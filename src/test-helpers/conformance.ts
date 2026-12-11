@@ -19,11 +19,13 @@ export interface ConformanceExpectations {
   //   (loads with numeric value NULL, text preserved)
   // - one row with an unparseable startDate (excluded)
   // - one row with an empty value (excluded)
-  // - one row with an unparseable endDate (still loads)
+  // - one row with an unparseable endDate (still loads), unless the format has
+  //   no end column to corrupt and sets `hasEndDateRow` to false
   quantityTable: string;
   validRows: number;
   oldRowYear: number;
   nonNumericValueText: string;
+  hasEndDateRow?: boolean;
   // Category-kind table with at least one row labeled `categoryLabel`.
   categoryTable: string;
   categoryLabel: string;
@@ -129,16 +131,17 @@ export function runFormatConformance(
       await loader.ensureTableLoaded(expected.quantityTable);
       // validRows + the non-numeric row + the invalid-endDate row survive;
       // the invalid-startDate row and the empty-value row are excluded.
+      const endDateRows = expected.hasEndDateRow === false ? 0 : 1;
       const result = await db.execute(
         `SELECT COUNT(*) as count FROM ${expected.quantityTable}`
       );
-      expect(Number(result[0].count)).toBe(expected.validRows + 2);
+      expect(Number(result[0].count)).toBe(expected.validRows + 1 + endDateRows);
 
       // endDate is not validated: the invalid-endDate row loads with NULL.
       const nullEnd = await db.execute(`
         SELECT COUNT(*) as count FROM ${expected.quantityTable} WHERE endDate IS NULL
       `);
-      expect(Number(nullEnd[0].count)).toBe(1);
+      expect(Number(nullEnd[0].count)).toBe(endDateRows);
     });
 
     test('full history loads with no date window', async () => {

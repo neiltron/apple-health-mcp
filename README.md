@@ -11,8 +11,9 @@ analytical queries, and health summaries.
 ## Requirements
 
 - Node.js 22 or newer
-- An Apple Health CSV export created with
+- An Apple Health CSV export created with either
   [Simple Health Export CSV](https://apps.apple.com/us/app/simple-health-export-csv/id1535380115)
+  or [HealthSave](https://apps.apple.com/app/id6759843047)
 
 The native Apple Health `export.xml` format is not currently supported.
 
@@ -52,6 +53,14 @@ the same command, arguments, environment, and `stdio` transport.
 2. Select **All** and choose the time range to export.
 3. Transfer the archive to the computer running your MCP client.
 4. Unzip it and set `HEALTH_DATA_DIR` to the resulting directory.
+
+With HealthSave, export as CSV, transfer the
+`healthsave_export_<timestamp>.csv` file to the computer, and set
+`HEALTH_DATA_DIR` to a directory that holds it and no Simple Health Export
+files. The server recognizes the file by its header, whatever it is called. See
+[HealthSave CSV](docs/architecture.md#healthsave-csv) for how its metrics map
+onto the tables. HealthSave's free exports cover up to 7 days at a time;
+longer ranges need its one-time Pro purchase.
 
 The server reads the files in place. It does not upload the export or make
 network requests, although query results returned to your MCP client may be
@@ -101,7 +110,8 @@ that does not fit in the limit fails with an explicit error instead.
 
 Other current limitations:
 
-- Only the Simple Health Export CSV layout is supported.
+- Only the Simple Health Export CSV and HealthSave CSV layouts are supported,
+  and one format per data directory.
 - The DuckDB database is in memory and is rebuilt for each server process, so
   each launch reloads from the CSV files. Persistent incremental import is
   planned future work, not current behavior.

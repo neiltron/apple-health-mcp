@@ -1,7 +1,7 @@
 # Architecture
 
 Apple Health MCP is a local, tools-only MCP server over `stdio`. It catalogs a
-directory of Simple Health Export CSV files and loads only the tables needed by
+directory of Simple Health Export CSV or HealthSave CSV files and loads only the tables needed by
 each request into an in-memory DuckDB database.
 
 ## Runtime flow
@@ -30,8 +30,9 @@ format. A `FormatImporter` carries a stable id and display name and exposes
 two operations: `detect` scans the data directory and returns the tables the
 format can produce (canonical lowercase names plus a table kind) without
 materializing anything, and `load` materializes one table into DuckDB,
-returning its row count. `src/importers/simple-csv/` is the only importer
-today and owns the filename regexes and the CSV dialect. Filename suffixes
+returning its row count. `src/importers/simple-csv/` owns the filename regexes
+and the CSV dialect of Simple Health Export CSV; `src/importers/healthsave-csv/`
+does the same for HealthSave CSV. Filename suffixes
 such as export dates are removed from the table name during detection.
 
 The registry enforces one format per data directory. When two importers claim
@@ -71,6 +72,37 @@ columns vary between export formats and are not treated as authoritative.
 The conformance suite in `src/test-helpers/conformance.ts` asserts this
 contract end-to-end for every importer; a new format adopts it by supplying
 fixtures.
+
+### HealthSave CSV
+
+A HealthSave export is one CSV file with a row per reading
+(`Date,Metric,Value,Unit,Source,...`), not one file per HealthKit type. The
+importer claims a file by its header, so a Simple Health Export directory is
+never claimed, and detection reads the metric column to list the tables. Each
+table loads from the same file. Its mapping to the canonical contract:
+
+- The 58 quantity metrics the app can export map to their
+  `hkquantitytypeidentifier*` tables, typed with the HealthKit identifier.
+- `sleep_<stage>` rows become one `hkcategorytypeidentifiersleepanalysis`
+  table with the stage as a `HKCategoryValueSleepAnalysis*` label in
+  `valueText`. HealthSave stores a segment's length in hours, so `endDate` is
+  derived from it. The app's own nightly `sleep_total` summary is a separate
+  `healthsave_sleep_total` table, so it never counts as extra sleep.
+- `workout_duration`, `workout_calories`, `workout_distance` and
+  `workout_elevation_gain` rows of one workout join into one row of
+  `hkworkoutactivitytype`.
+- `medication_*` rows load into `healthsave_medication_dose` with their dose
+  columns.
+- Any other metric loads into `healthsave_<metric>` with kind `other`, so it
+  stays queryable. A metric name that is not plain lowercase snake_case cannot
+  be a table name and is skipped.
+
+Cumulative metrics (steps, energy, nutrition) are daily totals, not raw
+samples. When several sources contributed, HealthSave also writes a per-source
+row for the same day; the importer keeps only the `Total (deduplicated)` row
+for that day so sums are not doubled. HealthSave records one timestamp per row,
+so `endDate` equals `startDate` except for sleep and workouts. As in the other
+importer, the clock time is kept and the UTC offset is dropped.
 
 ### Query safeguards
 
@@ -150,9 +182,9 @@ MCP client and are subject to that client's data handling.
 
 ## Current boundaries
 
-- Simple Health Export CSV is the only registered ingest format; the importer
-  interface exists so Apple Health XML and Health Auto Export can be added
-  without touching the catalog or loader.
+- Simple Health Export CSV and HealthSave CSV are the registered ingest
+  formats; the importer interface exists so Apple Health XML and Health Auto
+  Export can be added without touching the catalog or loader.
 - One export format per data directory.
 - The database is in memory and is rebuilt per process; incremental or
   persistent import is planned future work.
