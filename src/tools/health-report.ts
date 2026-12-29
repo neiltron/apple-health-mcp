@@ -7,6 +7,14 @@ import {
   BEATS_PER_MINUTE, DAILY_TOTALS, HAS_OVERLAP, KILOCALORIES, WORKOUT_ENERGY
 } from './report-measurements';
 
+// A typed, empty branch supplies NULL for absent optional columns without a
+// separate schema query on cache hits. Only catalog names and fixed report
+// column names belong here, never names taken directly from CSV headers.
+function reportSource(table: string, ...textColumns: string[]): string {
+  const defaults = ['NULL::TIMESTAMP AS endDate', ...textColumns.map(name => `NULL::VARCHAR AS ${name}`)];
+  return `(SELECT * FROM ${table} UNION ALL BY NAME SELECT ${defaults.join(', ')} WHERE FALSE)`;
+}
+
 function counted(count: bigint, label: string): string {
   return `${count} ${label}${Number(count) === 1 ? '' : 's'}`;
 }
@@ -164,19 +172,11 @@ export class HealthReportTool {
     }
   }
 
-  private async columnsFor(table: string): Promise<Set<string>> {
-    const columns = await this.db.execute(`
-      SELECT column_name FROM information_schema.columns WHERE table_name = '${table}'
-    `);
-    return new Set(columns.map(col => String(col.column_name).toLowerCase()));
-  }
-
-  private async quantities(table: string, range: DateRange): Promise<string> {
-    const columns = await this.columnsFor(table);
-    return `SELECT startDate, ${columns.has('enddate') ? 'endDate' : 'NULL::TIMESTAMP'} AS endDate,
+  private quantities(table: string, range: DateRange): string {
+    return `SELECT startDate, endDate,
         CASE WHEN value >= 0 THEN value END AS amount,
-        ${columns.has('unit') ? 'TRIM(unit::VARCHAR)' : 'NULL::VARCHAR'} AS measurement_unit
-      FROM ${table}
+        TRIM(unit) AS measurement_unit
+      FROM ${reportSource(table, 'unit')}
       WHERE DATE(startDate) BETWEEN '${range.start}' AND '${range.end}'`;
   }
 
@@ -187,7 +187,7 @@ export class HealthReportTool {
     const query = `
       WITH readings AS (
         SELECT startDate, ${BEATS_PER_MINUTE} AS bpm
-        FROM (${await this.quantities(table, dateRange)})
+        FROM (${this.quantities(table, dateRange)})
       )
       SELECT
         ROUND(AVG(bpm) FILTER (WHERE isfinite(bpm)), 1) AS avg_hr,
@@ -228,7 +228,7 @@ export class HealthReportTool {
       WITH observations AS (
         SELECT 'steps' AS metric, startDate, endDate,
           CASE WHEN measurement_unit = 'count' THEN amount END AS reading
-        FROM (${await this.quantities(table, dateRange)})
+        FROM (${this.quantities(table, dateRange)})
       )
       SELECT
         ROUND(AVG(total), 0) AS avg_daily_steps,
@@ -256,15 +256,14 @@ export class HealthReportTool {
   private async generateSleepSection(dateRange: DateRange): Promise<ReportSection> {
     const [table] = await this.ensureTables(['hkcategorytypeidentifiersleepanalysis']);
     if (!table) return this.missingSection('Sleep', 'sleep');
-    const columns = await this.columnsFor(table);
 
     // A nested stage may end before the next one starts, while an earlier
     // record still covers both. Compare against *all* prior ends, not LAG.
     // Touching intervals stay separate, preserving the start-date convention.
     const query = `
       WITH samples AS (
-        SELECT startDate, ${columns.has('enddate') ? 'endDate' : 'NULL::TIMESTAMP'} AS endDate
-        FROM ${table}
+        SELECT startDate, endDate
+        FROM ${reportSource(table)}
         WHERE LOWER(valueText) LIKE '%asleep%'
           AND DATE(startDate) BETWEEN '${dateRange.start}' AND '${dateRange.end}'
       ), asleep AS (
@@ -324,23 +323,12 @@ export class HealthReportTool {
 
     const selects: string[] = [];
     for (const table of tables) {
-      const columnNames = await this.columnsFor(table);
-      let typeExpr = `'${table}'`;
-      if (columnNames.has('type')) {
-        typeExpr = `COALESCE(type, ${typeExpr})`;
-      }
-      if (columnNames.has('activitytype')) {
-        typeExpr = `COALESCE(activityType, ${typeExpr})`;
-      }
-      const energy = columnNames.has('totalenergyburned') ? 'TRIM(totalEnergyBurned::VARCHAR)' : 'NULL::VARCHAR';
-      const unit = columnNames.has('totalenergyburnedunit')
-        ? "NULLIF(TRIM(totalEnergyBurnedUnit::VARCHAR), '')"
-        : 'NULL::VARCHAR';
+      const source = reportSource(table, 'type', 'activityType', 'totalEnergyBurned', 'totalEnergyBurnedUnit');
       selects.push(`
-        SELECT 'workout' AS metric, ${typeExpr} AS workout_type,
-          startDate, ${columnNames.has('enddate') ? 'endDate' : 'NULL::TIMESTAMP'} AS endDate,
-          ${energy} AS energy_text, ${unit} AS explicit_unit
-        FROM ${table}
+        SELECT 'workout' AS metric, COALESCE(activityType, type, '${table}') AS workout_type,
+          startDate, endDate, TRIM(totalEnergyBurned) AS energy_text,
+          NULLIF(TRIM(totalEnergyBurnedUnit), '') AS explicit_unit
+        FROM ${source}
         WHERE DATE(startDate) BETWEEN '${dateRange.start}' AND '${dateRange.end}'
       `);
     }
@@ -396,7 +384,7 @@ export class HealthReportTool {
     for (const table of tables) {
       sources.push(`SELECT '${table === active ? 'active' : 'basal'}' AS metric,
         startDate, endDate, ${KILOCALORIES} AS reading
-        FROM (${await this.quantities(table, dateRange)})`);
+        FROM (${this.quantities(table, dateRange)})`);
     }
 
     // An absent component stays NULL, so only days with both contribute
