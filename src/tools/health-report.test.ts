@@ -372,6 +372,24 @@ test('sleep unions nested, duplicate and overlapping stages but not adjacent sta
   expect(data.minimumHours).toBe(1);
   expect(data.maximumHours).toBe(6);
   expect(data.averageHours).toBe(3.5);
+  expect(result.summary).toContain('excluded 3 asleep intervals');
+});
+
+test('all invalid asleep intervals are distinguished from missing sleep data', async () => {
+  const result = await customReport(dir => writeCsv(dir, 'HKCategoryTypeIdentifierSleepAnalysis.csv',
+    'startDate,endDate,value', [
+      '2025-01-01 01:00:00 +0000,,asleep',
+      '2025-01-01 02:00:00 +0000,2025-01-01 02:00:00 +0000,asleepDeep',
+      '2025-01-01 03:00:00 +0000,2025-01-01 02:00:00 +0000,asleepCore',
+      '2025-01-01 04:00:00 +0000,,awake'
+    ]));
+  const { data, summary } = sectionByTitle(result, 'Sleep');
+  expect(data.averageHours).toBeNull();
+  expect(data.minimumHours).toBeNull();
+  expect(data.maximumHours).toBeNull();
+  expect(Number(data.nightsTracked)).toBe(0);
+  expect(summary).toContain('Sleep duration unavailable');
+  expect(summary).toContain('excluded 3 asleep intervals');
 });
 
 function quantities(dir: string, metric: string, rows: string[]): void {
@@ -451,6 +469,48 @@ describe('report quantity totals', () => {
     expect(summary).toContain('units');
   });
 
+  test('discloses equal weighting of heart rate samples, including possible duplicates', async () => {
+    const result = await customReport(dir => quantities(dir, 'HeartRate', [
+      'Watch,2025-01-01 01:00:00 +0000,2025-01-01 01:00:00 +0000,bpm,120',
+      'Watch,2025-01-01 01:00:00 +0000,2025-01-01 01:00:00 +0000,bpm,120',
+      'Watch,2025-01-01 02:00:00 +0000,2025-01-01 02:00:00 +0000,bpm,60'
+    ]));
+    const { data, summary } = sectionByTitle(result, 'Heart Rate');
+    expect(data.average).toBe(100);
+    expect(Number(data.totalReadings)).toBe(3);
+    expect(summary).toContain('equally');
+    expect(result.summary).toContain('possible duplicates');
+  });
+
+  test('excludes negative measurements but includes reported zeroes', async () => {
+    const result = await customReport(dir => {
+      for (const [metric, unit] of [['StepCount', 'count'], ['ActiveEnergyBurned', 'kcal'], ['HeartRate', 'bpm']]) {
+        quantities(dir, metric, [
+          `Watch,2025-01-01 01:00:00 +0000,2025-01-01 02:00:00 +0000,${unit},-100`,
+          `Watch,2025-01-02 01:00:00 +0000,2025-01-02 02:00:00 +0000,${unit},0`
+        ]);
+      }
+    });
+    const steps = sectionByTitle(result, 'Activity');
+    expect(steps.data.averageDailySteps).toBe(0);
+    expect(steps.data.totalSteps).toBeNull();
+    expect(steps.summary).toContain('excluded 1 day');
+    const energy = sectionByTitle(result, 'Calories');
+    expect(energy.data.averageActiveCalories).toBe(0);
+    expect(energy.summary).toContain('excluded daily values: 1 active');
+    const heart = sectionByTitle(result, 'Heart Rate');
+    expect(heart.data.average).toBe(0);
+    expect(heart.summary).toContain('excluded 1 reading');
+  });
+
+  test('does not check overlaps with rows starting before the selected range', async () => {
+    const result = await customReport(dir => quantities(dir, 'StepCount', [
+      'Watch,2024-12-31 23:30:00 +0000,2025-01-01 00:30:00 +0000,count,800',
+      'Phone,2025-01-01 00:01:00 +0000,2025-01-01 00:15:00 +0000,count,300'
+    ]));
+    expect(sectionByTitle(result, 'Activity').data.totalSteps).toBe(300);
+  });
+
   test('normalizes heart rate and counts only supported readings and their days', async () => {
     const result = await customReport(dir => quantities(dir, 'HeartRate', [
       'Watch,2025-01-01 01:00:00 +0000,2025-01-01 01:00:00 +0000,count/min,60',
@@ -512,7 +572,7 @@ describe('report workout totals', () => {
     expect(summary).toContain('calories withheld');
   });
 
-  test.each(['400,1,', '400 W,1,', '400 kcal,1,kJ', '400 kcal extra,1,', ',1,kcal'])(
+  test.each(['-100 kcal,1,', '400,1,', '400 W,1,', '400 kcal,1,kJ', '400 kcal extra,1,', ',1,kcal'])(
     'does not sum partial or ambiguous workout energy: %s', async fields => {
       const result = await customReport(dir => writeCsv(dir, 'HKWorkoutActivityType.csv',
         `${WORKOUT_HEADER},totalEnergyBurnedUnit`, [

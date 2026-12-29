@@ -146,7 +146,7 @@ export class HealthReportTool {
 
   private async generateSection(
     metric: string,
-    dateRange: { start: string; end: string }
+    dateRange: DateRange
   ): Promise<ReportSection | null> {
     switch (metric) {
       case 'heart_rate':
@@ -174,7 +174,8 @@ export class HealthReportTool {
   private async quantities(table: string, range: DateRange): Promise<string> {
     const columns = await this.columnsFor(table);
     return `SELECT startDate, ${columns.has('enddate') ? 'endDate' : 'NULL::TIMESTAMP'} AS endDate,
-        value AS amount, ${columns.has('unit') ? 'TRIM(unit::VARCHAR)' : 'NULL::VARCHAR'} AS measurement_unit
+        CASE WHEN value >= 0 THEN value END AS amount,
+        ${columns.has('unit') ? 'TRIM(unit::VARCHAR)' : 'NULL::VARCHAR'} AS measurement_unit
       FROM ${table}
       WHERE DATE(startDate) BETWEEN '${range.start}' AND '${range.end}'`;
   }
@@ -200,8 +201,11 @@ export class HealthReportTool {
     const [avgHr, minHr, maxHr, readings, days, excluded] = await this.runQuery(query);
     if (!readings && !excluded) return this.missingSection('Heart Rate', 'heart rate');
 
+    // Matching local timestamps and source labels do not identify a sample.
+    // Avoid guessing which readings to discard and state the weighting.
     const summary = readings
-      ? `Average heart rate: ${avgHr} bpm (${minHr}-${maxHr} bpm) across ${counted(days, 'day')}`
+      ? `Average heart rate: ${avgHr} bpm (${minHr}-${maxHr} bpm) across ${counted(days, 'day')}; ` +
+        'valid readings count equally, including possible duplicates'
       : 'Heart rate unavailable';
     return {
       title: 'Heart Rate',
@@ -249,27 +253,26 @@ export class HealthReportTool {
     };
   }
 
-  private async generateSleepSection(
-    dateRange: { start: string; end: string }
-  ): Promise<ReportSection> {
-    const tables = await this.ensureTables(['hkcategorytypeidentifiersleepanalysis']);
-    if (tables.length === 0) {
-      return this.missingSection('Sleep', 'sleep');
-    }
+  private async generateSleepSection(dateRange: DateRange): Promise<ReportSection> {
+    const [table] = await this.ensureTables(['hkcategorytypeidentifiersleepanalysis']);
+    if (!table) return this.missingSection('Sleep', 'sleep');
+    const columns = await this.columnsFor(table);
 
     // A nested stage may end before the next one starts, while an earlier
     // record still covers both. Compare against *all* prior ends, not LAG.
     // Touching intervals stay separate, preserving the start-date convention.
     const query = `
-      WITH asleep AS (
+      WITH samples AS (
+        SELECT startDate, ${columns.has('enddate') ? 'endDate' : 'NULL::TIMESTAMP'} AS endDate
+        FROM ${table}
+        WHERE LOWER(valueText) LIKE '%asleep%'
+          AND DATE(startDate) BETWEEN '${dateRange.start}' AND '${dateRange.end}'
+      ), asleep AS (
         SELECT startDate, endDate,
           MAX(endDate) OVER (
             ORDER BY startDate ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
           ) AS prior_end
-        FROM hkcategorytypeidentifiersleepanalysis
-        WHERE LOWER(valueText) LIKE '%asleep%'
-          AND endDate > startDate
-          AND DATE(startDate) BETWEEN '${dateRange.start}' AND '${dateRange.end}'
+        FROM samples WHERE endDate > startDate
       ), grouped AS (
         SELECT endDate,
           MAX(startDate) FILTER (WHERE prior_end IS NULL OR startDate >= prior_end)
@@ -287,15 +290,16 @@ export class HealthReportTool {
         ROUND(AVG(total_hours), 1) as avg_sleep_hours,
         ROUND(MIN(total_hours), 1) as min_sleep_hours,
         ROUND(MAX(total_hours), 1) as max_sleep_hours,
-        COUNT(*) as nights_tracked
+        COUNT(*) AS nights_tracked,
+        (SELECT COUNT(*) FROM samples WHERE endDate IS NULL OR endDate <= startDate) AS excluded
       FROM nights
     `;
 
-    const data = await this.runQuery(query);
-    const [avgSleep, minSleep, maxSleep, nights] = data.length ? data : [0, 0, 0, 0];
-    if (Number(nights) === 0) {
-      return this.missingSection('Sleep', 'sleep');
-    }
+    const [avgSleep, minSleep, maxSleep, nights, excluded] = await this.runQuery(query);
+    if (!nights && !excluded) return this.missingSection('Sleep', 'sleep');
+    const summary = nights
+      ? `Average ${avgSleep} hours/night across ${counted(nights, 'night')}`
+      : 'Sleep duration unavailable';
 
     return {
       title: 'Sleep',
@@ -305,13 +309,13 @@ export class HealthReportTool {
         maximumHours: maxSleep,
         nightsTracked: nights
       },
-      summary: `Average ${avgSleep} hours/night across ${counted(nights, 'night')}`
+      summary: excluded
+        ? `${summary}; excluded ${counted(excluded, 'asleep interval')} with missing or nonpositive duration`
+        : summary
     };
   }
 
-  private async generateWorkoutSection(
-    dateRange: { start: string; end: string }
-  ): Promise<ReportSection> {
+  private async generateWorkoutSection(dateRange: DateRange): Promise<ReportSection> {
     // Workouts may be exported as one table or as one table per activity type.
     const tables = await this.ensureTables(this.catalog.getTablesByKind('workout'));
     if (tables.length === 0) {
@@ -350,7 +354,7 @@ export class HealthReportTool {
         COUNT(DISTINCT workout_type) AS workout_types,
         ${HAS_OVERLAP} AS has_overlap,
         BOOL_OR(endDate IS NULL OR endDate < startDate) AS invalid_time,
-        BOOL_OR(kcal IS NULL OR NOT isfinite(kcal)) AS invalid_energy,
+        BOOL_OR(kcal IS NULL OR kcal < 0 OR NOT isfinite(kcal)) AS invalid_energy,
         CASE WHEN NOT invalid_time THEN
           ROUND(SUM(DATE_DIFF('second', startDate, endDate)) / 3600.0, 1) END AS total_hours,
         CASE WHEN NOT invalid_time THEN
@@ -409,16 +413,25 @@ export class HealthReportTool {
           BOOL_OR(has_overlap) AS overlap_found, BOOL_OR(invalid) AS invalid_found
         FROM daily GROUP BY day
       )
-      SELECT
-        ROUND(AVG(active_cal), 0), ROUND(AVG(basal_cal), 0), ROUND(AVG(active_cal + basal_cal), 0),
-        COUNT(active_cal), COUNT(basal_cal), COUNT(active_cal + basal_cal), COUNT(*),
-        SUM(excluded_active), SUM(excluded_basal), BOOL_OR(overlap_found), BOOL_OR(invalid_found)
+      SELECT struct_pack(
+        avgActive := ROUND(AVG(active_cal), 0),
+        avgBasal := ROUND(AVG(basal_cal), 0),
+        avgTotal := ROUND(AVG(active_cal + basal_cal), 0),
+        activeDays := COUNT(active_cal),
+        basalDays := COUNT(basal_cal),
+        pairedDays := COUNT(active_cal + basal_cal),
+        days := COUNT(*),
+        excludedActive := SUM(excluded_active),
+        excludedBasal := SUM(excluded_basal),
+        overlap := BOOL_OR(overlap_found),
+        invalid := BOOL_OR(invalid_found)
+      ) AS calories
       FROM paired
     `;
-    const [
+    const [{
       avgActive, avgBasal, avgTotal, activeDays, basalDays, pairedDays, days,
       excludedActive, excludedBasal, overlap, invalid
-    ] = await this.runQuery(query);
+    }] = await this.runQuery(query);
     if (!days) return this.missingSection('Calories', 'calories');
 
     const average = (value: number | null, count: bigint) =>
@@ -440,7 +453,7 @@ export class HealthReportTool {
 
   private getReportTitle(
     type: 'weekly' | 'monthly' | 'custom',
-    dateRange: { start: string; end: string }
+    dateRange: DateRange
   ): string {
     // Date-only strings parse at UTC midnight. Format them in UTC as well so
     // local time zones west of Greenwich do not display the previous day.

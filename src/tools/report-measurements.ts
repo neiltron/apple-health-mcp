@@ -15,6 +15,8 @@ export const BEATS_PER_MINUTE = `CASE LOWER(measurement_unit)
   WHEN 'count/s' THEN amount * 60
 END`;
 
+// Callers provide an observations CTE with metric, startDate, endDate and
+// either reading (daily totals) or energy_text and explicit_unit (workouts).
 // Both sides of a conflict must be flagged, even across midnight. The
 // running maximum catches nested intervals, and LEAD catches the earlier
 // start. A single point sample is valid; coincident starts are ambiguous.
@@ -28,6 +30,7 @@ const ORDERED_OBSERVATIONS = `
     LEAD(startDate) OVER (PARTITION BY metric ORDER BY startDate) AS next_start
   FROM observations`;
 
+// Aggregate over ordered rows grouped by metric-day or the workout period.
 export const HAS_OVERLAP = `BOOL_OR(
   prior_end > startDate OR next_start < endDate OR next_start = startDate
 )`;
