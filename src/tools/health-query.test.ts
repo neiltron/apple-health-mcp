@@ -1,5 +1,5 @@
 /* oxlint-disable anti-slop/no-chained-type-assertions, anti-slop/no-unknown-returns, anti-slop/require-safety-comment-for-type-assertion -- Focused partial class doubles exercise fail-closed and ordering paths without constructing unrelated native DuckDB state. */
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -157,41 +157,81 @@ describe('HealthQueryTool cold table references', () => {
   const heart = 'HKQuantityTypeIdentifierHeartRate';
   const hrv = `${heart}VariabilitySDNN`;
 
+  let dir: string;
+  let coldDb: HealthDataDB;
+  let catalog: FileCatalog;
+  let tables: TableLoader;
+  let queries: HealthQueryTool;
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(testRoot, 'siblings-'));
+    writeCsv(dir, `${hrv}.csv`, 'startDate,unit,value', ['2020-01-01 12:00:00 +0000,ms,56']);
+    writeCsv(dir, `${heart}.csv`, 'unit,value', ['count/min,60']);
+    catalog = new FileCatalog(dir, defaultRegistry());
+    await catalog.initialize();
+    coldDb = new HealthDataDB({ dataDir: dir, maxMemoryMB: 512 });
+    await coldDb.initialize();
+    tables = new TableLoader(coldDb, catalog);
+    queries = new HealthQueryTool(coldDb, new QueryCache(1), tables);
+  });
+
+  afterEach(async () => {
+    await coldDb.close();
+  });
+
+  test('targeted metadata filters discover cold tables without loading other names', async () => {
+    const name = hrv.toLowerCase();
+    const cases: Array<[string, number]> = [
+      [`SELECT column_name FROM information_schema.columns WHERE table_name = '${name}'`, 4],
+      [`SELECT table_name FROM duckdb_tables() WHERE table_name = '${name}'`, 1],
+      [`SELECT '${heart}' FROM information_schema.tables t WHERE '${name}' = t.table_name`, 1],
+      [`FROM duckdb_columns c WHERE lower(c.table_name) IN ('${name}', 'absent')
+        AND column_name <> '${heart}'`, 4]
+    ];
+    for (const [query, count] of cases) {
+      expect((await queries.execute({ query })).rowCount).toBe(count);
+      expect(catalog.getLoadedTables()).toEqual([name]);
+      await tables.unloadTable(name);
+    }
+    await queries.execute({ query: `SELECT '${heart}' FROM duckdb_tables()` });
+    await queries.execute({ query: `FROM information_schema.columns WHERE column_name = '${heart}'` });
+    await queries.execute({ query: `FROM (SELECT 'x' AS table_name) WHERE table_name = '${heart}'` });
+    await queries.execute({
+      query: `FROM duckdb_tables() t, (SELECT 'x' AS table_name) other WHERE other.table_name = '${heart}'`
+    });
+    expect(catalog.getLoadedTables()).toEqual([]);
+  });
+
   for (const sibling of ['malformed', 'removed']) {
     test(`loads HRV even when the HeartRate CSV is ${sibling}`, async () => {
-      const dir = mkdtempSync(join(testRoot, 'siblings-'));
-      writeCsv(dir, `${hrv}.csv`, 'startDate,unit,value', ['2020-01-01 12:00:00 +0000,ms,56']);
-      writeCsv(dir, `${heart}.csv`, 'unit,value', ['count/min,60']);
-      const catalog = new FileCatalog(dir, defaultRegistry());
-      await catalog.initialize();
       if (sibling === 'removed') rmSync(join(dir, `${heart}.csv`));
-      const coldDb = new HealthDataDB({ dataDir: dir, maxMemoryMB: 512 });
-      try {
-        await coldDb.initialize();
-        const tables = new TableLoader(coldDb, catalog);
-        const queries = new HealthQueryTool(coldDb, new QueryCache(1), tables);
-        for (const query of [
-          `SELECT value FROM ${hrv}`,
-          `SELECT '${heart}' AS "${heart}" FROM main."${hrv}" AS ${heart} /* ${heart} */`,
-          `WITH ${heart} AS (SELECT value FROM ${hrv}) SELECT * FROM ${heart}`,
-          `FROM query_table('${hrv}')`,
-          `FROM query_table(upper('${hrv}'::VARCHAR))`,
-          `FROM query_table(['main."${hrv}"'])`,
-          `FROM pragma_table_info('${hrv}')`,
-          `SHOW ${hrv}`,
-          `SUMMARIZE SELECT value FROM ${hrv}`,
-          `TABLE ${hrv}`
-        ]) {
-          expect((await queries.execute({ query })).rowCount).toBeGreaterThan(0);
-          expect(catalog.getLoadedTables()).toEqual([hrv.toLowerCase()]);
-          await tables.unloadTable(hrv);
-        }
-        await expect(queries.execute({ query: `FROM ${heart}` })).rejects.toThrow(
-          `Failed to load table ${heart.toLowerCase()}`
-        );
-      } finally {
-        await coldDb.close();
+      for (const query of [
+        `SELECT value FROM ${hrv}`,
+        `SELECT '${heart}' AS "${heart}" FROM main."${hrv}" AS ${heart} /* ${heart} */`,
+        `WITH ${heart} AS (SELECT value FROM ${hrv}) SELECT * FROM ${heart}`,
+        `FROM query_table('${hrv}')`,
+        `FROM query_table(${hrv})`,
+        `FROM query_table([${hrv}])`,
+        `FROM query_table(main.${hrv})`,
+        `FROM query_table(trim(' ${hrv} '))`,
+        `FROM query_table('${hrv}' || '')`,
+        `FROM query_table('${heart}' || 'VariabilitySDNN')`,
+        `FROM query_table(CASE WHEN TRUE THEN '${hrv}' ELSE '${heart}' END)`,
+        `FROM query_table(CASE WHEN FALSE THEN '${heart}' ELSE '${hrv}' END)`,
+        `FROM query_table(upper('${hrv}'::VARCHAR))`,
+        `FROM query_table(['main."${hrv}"'])`,
+        `FROM pragma_table_info('${hrv}')`,
+        `SHOW ${hrv}`,
+        `SUMMARIZE SELECT value FROM ${hrv}`,
+        `TABLE ${hrv}`
+      ]) {
+        expect((await queries.execute({ query })).rowCount).toBeGreaterThan(0);
+        expect(catalog.getLoadedTables()).toEqual([hrv.toLowerCase()]);
+        await tables.unloadTable(hrv);
       }
+      await expect(queries.execute({ query: `FROM ${heart}` })).rejects.toThrow(
+        `Failed to load table ${heart.toLowerCase()}`
+      );
     });
   }
 });

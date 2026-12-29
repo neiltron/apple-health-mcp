@@ -58,10 +58,21 @@ and loads only exact matches (`ensureTablesForQuery`). A query for
 `HKQuantityTypeIdentifierHeartRate`, even if the shorter name also appears in
 a comment, alias, or ordinary string literal.
 
-For `query_table`, use literal table names or lists of names. The loader also
-recognizes literal names in table metadata functions such as
-`pragma_table_info`. It does not evaluate SQL expressions to discover names;
-computed names may require the table to be loaded already.
+For `query_table` and functions such as `pragma_table_info`, use literal
+names or bare identifiers. `query_table` also accepts lists of names. The
+loader looks through casts, `lower` and `upper` for case-insensitive matching.
+It recognizes `trim` of a string literal, two literals joined by `||`, and
+`CASE` arms selected by literal `TRUE` or `FALSE`. It does not run SQL to
+resolve names or guess at other predicates. More complex computed names may
+require the table to be loaded already.
+
+A targeted lookup such as `SELECT column_name FROM information_schema.columns
+WHERE table_name = 'hkquantitytypeidentifierstepcount'` loads that table first.
+This applies to literal `=` and `IN (...)` filters on `table_name` in the
+same `SELECT`'s `WHERE` clause as `information_schema.columns`,
+`information_schema.tables`, `duckdb_columns` or `duckdb_tables` (including
+the DuckDB function forms). Broad metadata scans and pattern searches do not
+load the whole catalog; use `health_schema` to discover available exports.
 
 ### Normalization
 
