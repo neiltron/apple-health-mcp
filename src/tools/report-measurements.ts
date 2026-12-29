@@ -19,7 +19,7 @@ END`;
 // running maximum catches nested intervals, and LEAD catches the earlier
 // start. A single point sample is valid; coincident starts are ambiguous.
 // Never partition by source: two devices can measure the same activity.
-export const ORDERED_OBSERVATIONS = `
+const ORDERED_OBSERVATIONS = `
   SELECT *,
     MAX(endDate) OVER (
       PARTITION BY metric ORDER BY startDate
@@ -41,3 +41,16 @@ export const DAILY_TOTALS = `
     CASE WHEN NOT COALESCE(has_overlap, FALSE) AND NOT invalid THEN SUM(reading) END AS total
   FROM (${ORDERED_OBSERVATIONS})
   GROUP BY metric, day`;
+
+// Accept a complete number and optional suffix, not the first number in an
+// arbitrary string. No inferred default: a bare number needs an explicit unit.
+export const WORKOUT_ENERGY = String.raw`
+  SELECT *,
+    regexp_extract(energy_text,
+      '^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*([a-zA-Z]*)$',
+      ['quantity', 'suffix']) AS parsed,
+    TRY_CAST(parsed['quantity'] AS DOUBLE) AS amount,
+    CASE WHEN explicit_unit IS NULL OR parsed['suffix'] = '' OR parsed['suffix'] = explicit_unit
+      THEN COALESCE(explicit_unit, parsed['suffix']) END AS measurement_unit,
+    ${KILOCALORIES} AS kcal
+  FROM (${ORDERED_OBSERVATIONS})`;

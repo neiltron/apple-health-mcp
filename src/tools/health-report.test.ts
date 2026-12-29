@@ -185,7 +185,11 @@ describe('HealthReportTool workouts', () => {
     const data = sectionByTitle(report, 'Workouts').data;
     expect(Number(data.totalWorkouts)).toBe(10);
     expect(Number(data.workoutTypes)).toBe(2);
-    expect(Number(data.totalCalories)).toBe(4000);
+    // The two 30-minute records each day coincide, and their bare 400s
+    // don't establish a unit. Neither is a basis for claiming 4000 kcal.
+    expect(data.totalCalories).toBeNull();
+    expect(data.distinctHours).toBe(2.5);
+    expect(sectionByTitle(report, 'Workouts').summary).toContain('overlap');
   });
 
   test('derives hours from timestamps, not the duration column', () => {
@@ -473,4 +477,52 @@ describe('report quantity totals', () => {
     expect(summary).toContain('unavailable');
     expect(summary).not.toContain('bpm');
   });
+});
+
+describe('report workout totals', () => {
+  test('adds adjacent workouts after converting inline and explicit energy units', async () => {
+    const result = await customReport(dir => {
+      writeCsv(dir, 'HKWorkoutActivityTypeRunning.csv', WORKOUT_HEADER, [
+        'Running,Watch,1,2025-01-01 01:00:00 +0000,2025-01-01 02:00:00 +0000,60,50 Cal,1',
+        'Running,Watch,1,2025-01-01 02:00:00 +0000,2025-01-01 03:00:00 +0000,60,418.4 kJ,1'
+      ]);
+      writeCsv(dir, 'HKWorkoutActivityTypeCycling.csv', `${WORKOUT_HEADER},totalEnergyBurnedUnit`, [
+        'Cycling,Watch,1,2025-01-01 03:00:00 +0000,2025-01-01 04:00:00 +0000,60,150,1,kcal'
+      ]);
+    });
+    const { data } = sectionByTitle(result, 'Workouts');
+    expect(Number(data.totalWorkouts)).toBe(3);
+    expect(Number(data.workoutTypes)).toBe(2);
+    expect(data.totalHours).toBe(3);
+    expect(data.totalCalories).toBe(300);
+    expect(data.distinctHours).toBeUndefined();
+  });
+
+  test('distinguishes recorded and distinct time even when all overlapping units are known', async () => {
+    const result = await customReport(dir => writeCsv(dir, 'HKWorkoutActivityType.csv', WORKOUT_HEADER, [
+      'Running,Watch,1,2025-01-01 01:00:00 +0000,2025-01-01 05:00:00 +0000,1,150 kcal,1',
+      'Running,Phone,1,2025-01-01 02:00:00 +0000,2025-01-01 03:00:00 +0000,1,50 kcal,1',
+      'Running,Phone,1,2025-01-01 04:00:00 +0000,2025-01-01 06:00:00 +0000,1,100 kcal,1'
+    ]));
+    const { data, summary } = sectionByTitle(result, 'Workouts');
+    expect(data.totalHours).toBe(7);
+    expect(data.distinctHours).toBe(5);
+    expect(data.totalCalories).toBeNull();
+    expect(summary).toContain('recorded hours');
+    expect(summary).toContain('calories withheld');
+  });
+
+  test.each(['400,1,', '400 W,1,', '400 kcal,1,kJ', '400 kcal extra,1,', ',1,kcal'])(
+    'does not sum partial or ambiguous workout energy: %s', async fields => {
+      const result = await customReport(dir => writeCsv(dir, 'HKWorkoutActivityType.csv',
+        `${WORKOUT_HEADER},totalEnergyBurnedUnit`, [
+          'Walking,Phone,1,2025-01-01 01:00:00 +0000,2025-01-01 02:00:00 +0000,1,100,1,kcal',
+          `Running,Watch,1,2025-01-01 02:00:00 +0000,2025-01-01 03:00:00 +0000,1,${fields}`
+        ]));
+      const { data, summary } = sectionByTitle(result, 'Workouts');
+      expect(data.totalHours).toBe(2);
+      expect(data.totalCalories).toBeNull();
+      expect(summary).toContain('units');
+    }
+  );
 });

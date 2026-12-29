@@ -3,10 +3,12 @@ import type { QueryCache } from '../core/cache';
 import type { FileCatalog } from '../db/catalog';
 import type { TableLoader } from '../db/loader';
 import type { HealthReportArgs } from '../types';
-import { BEATS_PER_MINUTE, DAILY_TOTALS, KILOCALORIES } from './report-measurements';
+import {
+  BEATS_PER_MINUTE, DAILY_TOTALS, HAS_OVERLAP, KILOCALORIES, WORKOUT_ENERGY
+} from './report-measurements';
 
-function dayCount(days: bigint): string {
-  return `${days} ${Number(days) === 1 ? 'day' : 'days'}`;
+function counted(count: bigint, label: string): string {
+  return `${count} ${label}${Number(count) === 1 ? '' : 's'}`;
 }
 
 function exclusionReason(overlap: boolean, invalid: boolean): string {
@@ -199,7 +201,7 @@ export class HealthReportTool {
     if (!readings && !excluded) return this.missingSection('Heart Rate', 'heart rate');
 
     const summary = readings
-      ? `Average heart rate: ${avgHr} bpm (${minHr}-${maxHr} bpm) across ${dayCount(days)}`
+      ? `Average heart rate: ${avgHr} bpm (${minHr}-${maxHr} bpm) across ${counted(days, 'day')}`
       : 'Heart rate unavailable';
     return {
       title: 'Heart Rate',
@@ -210,7 +212,7 @@ export class HealthReportTool {
         totalReadings: readings,
         daysWithData: days
       },
-      summary: summary + (excluded ? `; excluded ${excluded} readings with invalid values or unsupported/missing units` : '')
+      summary: summary + (excluded ? `; excluded ${counted(excluded, 'reading')} with invalid values or unsupported/missing units` : '')
     };
   }
 
@@ -236,13 +238,13 @@ export class HealthReportTool {
     if (!activeDays && !excluded) return this.missingSection('Activity', 'activity');
 
     const average = activeDays
-      ? `Average ${Number(avgSteps).toLocaleString()} steps/day across ${dayCount(activeDays)}`
+      ? `Average ${Number(avgSteps).toLocaleString()} steps/day across ${counted(activeDays, 'day')}`
       : 'Step average unavailable';
     return {
       title: 'Activity',
       data: { averageDailySteps: avgSteps, totalSteps, activeDays },
       summary: excluded
-        ? `${average}; total withheld; excluded ${dayCount(excluded)} (${exclusionReason(overlap, invalid)})`
+        ? `${average}; total withheld; excluded ${counted(excluded, 'day')} (${exclusionReason(overlap, invalid)})`
         : `${average} (${Number(totalSteps).toLocaleString()} total)`
     };
   }
@@ -303,7 +305,7 @@ export class HealthReportTool {
         maximumHours: maxSleep,
         nightsTracked: nights
       },
-      summary: `Average ${avgSleep} hours/night across ${nights} nights`
+      summary: `Average ${avgSleep} hours/night across ${counted(nights, 'night')}`
     };
   }
 
@@ -318,15 +320,7 @@ export class HealthReportTool {
 
     const selects: string[] = [];
     for (const table of tables) {
-      const columns = await this.db.execute(`
-        SELECT column_name
-        FROM information_schema.columns
-        WHERE table_name = '${table}'
-      `);
-      const columnNames = new Set(
-        columns.map((col: any) => String(col.column_name).toLowerCase())
-      );
-
+      const columnNames = await this.columnsFor(table);
       let typeExpr = `'${table}'`;
       if (columnNames.has('type')) {
         typeExpr = `COALESCE(type, ${typeExpr})`;
@@ -334,46 +328,58 @@ export class HealthReportTool {
       if (columnNames.has('activitytype')) {
         typeExpr = `COALESCE(activityType, ${typeExpr})`;
       }
-      const energyExpr = columnNames.has('totalenergyburned')
-        ? 'TRY_CAST(totalEnergyBurned AS DOUBLE)'
-        : 'NULL';
-
-      // Duration comes from the timestamps. The exported duration column is
-      // minutes in some formats and seconds in others, so it cannot be trusted.
+      const energy = columnNames.has('totalenergyburned') ? 'TRIM(totalEnergyBurned::VARCHAR)' : 'NULL::VARCHAR';
+      const unit = columnNames.has('totalenergyburnedunit')
+        ? "NULLIF(TRIM(totalEnergyBurnedUnit::VARCHAR), '')"
+        : 'NULL::VARCHAR';
       selects.push(`
-        SELECT
-          ${typeExpr} as workout_type,
-          DATE_DIFF('second', startDate, endDate) as duration_seconds,
-          ${energyExpr} as energy
+        SELECT 'workout' AS metric, ${typeExpr} AS workout_type,
+          startDate, ${columnNames.has('enddate') ? 'endDate' : 'NULL::TIMESTAMP'} AS endDate,
+          ${energy} AS energy_text, ${unit} AS explicit_unit
         FROM ${table}
         WHERE DATE(startDate) BETWEEN '${dateRange.start}' AND '${dateRange.end}'
       `);
     }
 
+    // Preserve the sum of recorded durations. For distinct elapsed time,
+    // count only each interval's extension beyond the latest preceding end.
     const query = `
+      WITH observations AS (${selects.join('\nUNION ALL\n')})
       SELECT
-        COUNT(*) as total_workouts,
-        COUNT(DISTINCT workout_type) as workout_types,
-        ROUND(SUM(duration_seconds) / 3600.0, 1) as total_hours,
-        ROUND(SUM(energy), 0) as total_calories
-      FROM (${selects.join('\n        UNION ALL\n')})
+        COUNT(*) AS total_workouts,
+        COUNT(DISTINCT workout_type) AS workout_types,
+        ${HAS_OVERLAP} AS has_overlap,
+        BOOL_OR(endDate IS NULL OR endDate < startDate) AS invalid_time,
+        BOOL_OR(kcal IS NULL OR NOT isfinite(kcal)) AS invalid_energy,
+        CASE WHEN NOT invalid_time THEN
+          ROUND(SUM(DATE_DIFF('second', startDate, endDate)) / 3600.0, 1) END AS total_hours,
+        CASE WHEN NOT invalid_time THEN
+          ROUND(SUM(GREATEST(0, DATE_DIFF('second', GREATEST(startDate, prior_end), endDate))) / 3600.0, 1)
+        END AS distinct_hours,
+        CASE WHEN NOT (COALESCE(has_overlap, FALSE) OR invalid_time OR invalid_energy)
+          THEN ROUND(SUM(kcal), 0) END AS total_calories
+      FROM (${WORKOUT_ENERGY})
     `;
 
-    const data = await this.runQuery(query);
-    const [workouts, types, hours, calories] = data.length ? data : [0, 0, 0, null];
-    if (Number(workouts) === 0) {
-      return this.missingSection('Workouts', 'workouts');
-    }
+    const [workouts, types, overlap, invalidTime, invalidEnergy, hours, distinctHours, calories] =
+      await this.runQuery(query);
+    if (!workouts) return this.missingSection('Workouts', 'workouts');
 
+    const details = [`${counted(workouts, 'workout record')} (${counted(types, 'type')})`];
+    details.push(invalidTime ? 'duration unavailable (invalid intervals)' : `${hours} recorded hours`);
+    if (overlap) {
+      details.push(invalidTime ? 'overlapping workouts' : `${distinctHours} distinct hours after overlap`);
+    }
+    if (calories === null) {
+      details.push(invalidEnergy
+        ? 'workout calories withheld (missing or invalid energy values, or missing, unsupported or conflicting units)'
+        : 'workout calories withheld');
+    }
+    const data = { totalWorkouts: workouts, workoutTypes: types, totalHours: hours, totalCalories: calories };
     return {
       title: 'Workouts',
-      data: {
-        totalWorkouts: workouts,
-        workoutTypes: types,
-        totalHours: hours,
-        totalCalories: calories
-      },
-      summary: `${workouts} workouts (${types} types) totaling ${hours} hours`
+      data: overlap ? { ...data, distinctHours } : data,
+      summary: details.join('; ')
     };
   }
 
@@ -416,7 +422,7 @@ export class HealthReportTool {
     if (!days) return this.missingSection('Calories', 'calories');
 
     const average = (value: number | null, count: bigint) =>
-      value === null ? 'unavailable' : `${value} kcal/day (${dayCount(count)})`;
+      value === null ? 'unavailable' : `${value} kcal/day (${counted(count, 'day')})`;
     const summary = `Daily calorie averages: active ${average(avgActive, activeDays)}, ` +
       `basal ${average(avgBasal, basalDays)}, combined ${average(avgTotal, pairedDays)}`;
     return {
