@@ -16,7 +16,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 
 import { HealthDataDB } from "./db/database.js";
-import { FileCatalog, projectTableInfo } from "./db/catalog.js";
+import { FileCatalog, readTablesResource } from "./db/catalog.js";
 import { TableLoader } from "./db/loader.js";
 import { defaultRegistry } from "./importers/index.js";
 import { QueryCache } from "./core/cache.js";
@@ -190,37 +190,14 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
         }]
       };
 
-    case "health://tables": {
-      // Pick up files exported after startup; keep the current catalog if the
-      // rescan fails.
-      try {
-        await catalog.refresh();
-      } catch {
-        // keep the existing catalog
-      }
-      // Report table names only; catalog entries also hold local file paths
-      // and importer references, which stay out of protocol responses.
-      const tables = projectTableInfo(catalog.getTableInfo());
-      // Keep parity with health_schema: a recorded multi-format conflict is
-      // visible on this surface too, so resource-only clients learn that new
-      // files are not being picked up.
-      const conflict = catalog.getScanConflict();
+    case "health://tables":
       return {
         contents: [{
           uri,
           mimeType: "application/json",
-          text: JSON.stringify(
-            {
-              totalTables: tables.length,
-              tables,
-              scanWarning: conflict?.message
-            },
-            jsonReplacer,
-            2
-          )
+          text: JSON.stringify(await readTablesResource(catalog), jsonReplacer, 2)
         }]
       };
-    }
 
     default:
       throw new McpError(

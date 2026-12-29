@@ -1,6 +1,6 @@
 # Architecture
 
-Apple Health MCP is a local, tools-only MCP server over `stdio`. It catalogs a
+Apple Health MCP is a local MCP server over `stdio`. It catalogs a
 directory of Simple Health Export CSV files and loads only the tables needed by
 each request into an in-memory DuckDB database.
 
@@ -36,8 +36,10 @@ such as export dates are removed from the table name during detection.
 
 The registry enforces one format per data directory. When two importers claim
 files in the same scan, the catalog records a typed conflict — surfaced
-through `health_schema` with the fix (split the directories) — and keeps its
-previous state rather than picking a winner.
+through `health_schema` with `error` and `suggestion` (split the directories)
+— and keeps its previous state rather than picking a winner. The conflict
+stays recorded across unrelated scan failures until a non-conflicting scan
+succeeds; `health://tables` keeps its `{ totalTables, tables }` response shape.
 
 ### Catalog and lazy loading
 
@@ -159,5 +161,4 @@ MCP client and are subject to that client's data handling.
 - Query inspection accepts one DuckDB SELECT-family analytical statement and
   blocks five selected operational functions; lazy-load table detection is
   still string-based.
-- The implementation exposes tools only—no resources, prompts, HTTP transport,
-  or hosted service.
+- The server runs locally over `stdio`—no HTTP transport or hosted service.
