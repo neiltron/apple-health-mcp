@@ -132,9 +132,25 @@ Remaining risks include expensive queries without a timeout or CPU limit,
 future DuckDB functions with side effects, symbolic links in the data directory,
 engine defects, and writes to the data directory.
 
-Query results use an in-memory bounded cache. Aggregate queries receive a
-ten-minute TTL. For non-aggregate queries, requests involving `CURRENT_DATE` or
-`NOW()` receive one minute and other requests receive five minutes.
+### Result caching
+
+`health_query` and `health_report` share a bounded in-memory SQL result cache.
+After loading the required tables, both tools check the loader's generation.
+Every load or eviction attempt advances it on completion, even if an import
+fails or is superseded: the old table may already have been dropped. The next
+lookup clears the entire cache, since joins and metadata queries can observe
+changes beyond a single named table. While any load or drop is underway,
+requests bypass the cache. A query that finishes in a different generation
+returns its rows to its caller without caching them.
+
+For example, when `health_schema` loads a new dated StepCount CSV in place of
+the previous one, identical SQL immediately uses the new rows. A catalog scan
+alone does not reload a table whose path is unchanged. In-place edits to a
+loaded file require eviction and reload or a server restart.
+
+Within a generation, SQL containing `GROUP BY`, `AVG(` or `SUM(` receives a
+ten-minute TTL. Otherwise `CURRENT_DATE` or `NOW()` gives one minute and all
+other SQL (including a plain `COUNT(*)`) gets five minutes.
 
 ### Memory management
 

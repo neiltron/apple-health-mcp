@@ -38,7 +38,7 @@ beforeEach(async () => {
   catalog = new FileCatalog(dataDir, defaultRegistry());
   await catalog.initialize();
   loader = new TableLoader(db, catalog);
-  const cache = new QueryCache(1);
+  const cache = new QueryCache(2);
   queries = new HealthQueryTool(db, cache, loader);
   reports = new HealthReportTool(db, cache, catalog, loader);
   schema = new HealthSchemaTool(db, catalog, loader);
@@ -48,6 +48,12 @@ afterEach(async () => {
   await db.close();
   rmSync(dataDir, { recursive: true, force: true });
 });
+
+const report = () => reports.execute({
+  report_type: 'custom', start_date: '2026-01-01', end_date: '2026-01-02',
+  include_metrics: ['activity']
+});
+const tables = () => queries.execute({ query: 'SHOW TABLES' });
 
 function replaceExport(): void {
   rmSync(join(dataDir, first));
@@ -63,12 +69,75 @@ test('identical SQL reflects a new dated export loaded by health_schema', async 
 });
 
 test('a report reloads its metric after refresh before consulting the cache', async () => {
-  const report = () => reports.execute({
-    report_type: 'custom', start_date: '2026-01-01', end_date: '2026-01-02',
-    include_metrics: ['activity']
-  });
   expect((await report()).sections[0].data.totalSteps).toBe(10);
   replaceExport();
   await catalog.refresh();
   expect((await report()).sections[0].data.totalSteps).toBe(30);
+});
+
+test('unchanged tables still allow cache hits for both tools', async () => {
+  await queries.execute({ query });
+  await report();
+  await catalog.refresh();
+
+  const execute = db.execute.bind(db);
+  const statements: string[] = [];
+  db.execute = async sql => {
+    statements.push(sql);
+    return execute(sql);
+  };
+  await queries.execute({ query });
+  await report();
+  expect(statements).toEqual([]);
+});
+
+test('metadata sees a drop during eviction and a subsequent cold load', async () => {
+  expect((await tables()).rows).toEqual([]);
+  await loader.ensureTableLoaded(steps);
+  expect((await tables()).rows).toEqual([[steps.toLowerCase()]]);
+
+  // Read after DuckDB drops the table but before the loader finishes eviction.
+  const run = db.run.bind(db);
+  let duringDrop: string[][] | undefined;
+  db.run = async sql => {
+    await run(sql);
+    duringDrop = (await tables()).rows;
+  };
+  await loader.unloadTable(steps);
+  db.run = run;
+  expect(duringDrop).toEqual([]);
+  expect((await tables()).rows).toEqual([]);
+  await loader.ensureTableLoaded(steps);
+  expect((await tables()).rows).toEqual([[steps.toLowerCase()]]);
+});
+
+test('a failed replacement cannot reuse old rows or leave cached metadata behind', async () => {
+  await queries.execute({ query });
+  expect((await tables()).rows).toEqual([[steps.toLowerCase()]]);
+  rmSync(join(dataDir, first));
+  writeCsv(dataDir, second, 'unit,value', ['count,20']);
+  await catalog.refresh();
+  await expect(queries.execute({ query })).rejects.toThrow('no startDate column');
+  expect((await tables()).rows).toEqual([]);
+
+  writeCsv(dataDir, second, header, rows);
+  expect((await queries.execute({ query })).rows).toEqual([[2n, 30]]);
+});
+
+test('a late query cannot overwrite a newer result for the same SQL', async () => {
+  const execute = db.execute.bind(db);
+  let reads = 0;
+  db.execute = async sql => {
+    const result = await execute(sql);
+    if (sql === query && ++reads === 1) {
+      // Finish a second request before delivering the first request's rows.
+      replaceExport();
+      await catalog.refresh();
+      expect((await queries.execute({ query })).rows).toEqual([[2n, 30]]);
+    }
+    return result;
+  };
+  expect((await queries.execute({ query })).rows).toEqual([[1n, 10]]);
+  expect((await queries.execute({ query })).rows).toEqual([[2n, 30]]);
+  expect(reads).toBe(2);
 });
