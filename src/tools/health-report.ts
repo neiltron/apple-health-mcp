@@ -3,6 +3,18 @@ import type { QueryCache } from '../core/cache';
 import type { FileCatalog } from '../db/catalog';
 import type { TableLoader } from '../db/loader';
 import type { HealthReportArgs } from '../types';
+import { BEATS_PER_MINUTE, DAILY_TOTALS, KILOCALORIES } from './report-measurements';
+
+function dayCount(days: bigint): string {
+  return `${days} ${Number(days) === 1 ? 'day' : 'days'}`;
+}
+
+function exclusionReason(overlap: boolean, invalid: boolean): string {
+  const reasons = [];
+  if (overlap) reasons.push('overlapping observations');
+  if (invalid) reasons.push('invalid values, intervals or unsupported/missing units');
+  return reasons.join('; ');
+}
 
 interface ReportSection {
   title: string;
@@ -150,31 +162,45 @@ export class HealthReportTool {
     }
   }
 
-  private async generateHeartRateSection(
-    dateRange: { start: string; end: string }
-  ): Promise<ReportSection> {
-    const tables = await this.ensureTables(['hkquantitytypeidentifierheartrate']);
-    if (tables.length === 0) {
-      return this.missingSection('Heart Rate', 'heart rate');
-    }
+  private async columnsFor(table: string): Promise<Set<string>> {
+    const columns = await this.db.execute(`
+      SELECT column_name FROM information_schema.columns WHERE table_name = '${table}'
+    `);
+    return new Set(columns.map(col => String(col.column_name).toLowerCase()));
+  }
+
+  private async quantities(table: string, range: DateRange): Promise<string> {
+    const columns = await this.columnsFor(table);
+    return `SELECT startDate, ${columns.has('enddate') ? 'endDate' : 'NULL::TIMESTAMP'} AS endDate,
+        value AS amount, ${columns.has('unit') ? 'TRIM(unit::VARCHAR)' : 'NULL::VARCHAR'} AS measurement_unit
+      FROM ${table}
+      WHERE DATE(startDate) BETWEEN '${range.start}' AND '${range.end}'`;
+  }
+
+  private async generateHeartRateSection(dateRange: DateRange): Promise<ReportSection> {
+    const [table] = await this.ensureTables(['hkquantitytypeidentifierheartrate']);
+    if (!table) return this.missingSection('Heart Rate', 'heart rate');
 
     const query = `
+      WITH readings AS (
+        SELECT startDate, ${BEATS_PER_MINUTE} AS bpm
+        FROM (${await this.quantities(table, dateRange)})
+      )
       SELECT
-        ROUND(AVG(value), 1) as avg_hr,
-        ROUND(MIN(value), 1) as min_hr,
-        ROUND(MAX(value), 1) as max_hr,
-        COUNT(*) as total_readings,
-        COUNT(DISTINCT DATE(startDate)) as days_with_data
-      FROM hkquantitytypeidentifierheartrate
-      WHERE DATE(startDate) BETWEEN '${dateRange.start}' AND '${dateRange.end}'
+        ROUND(AVG(bpm) FILTER (WHERE isfinite(bpm)), 1) AS avg_hr,
+        ROUND(MIN(bpm) FILTER (WHERE isfinite(bpm)), 1) AS min_hr,
+        ROUND(MAX(bpm) FILTER (WHERE isfinite(bpm)), 1) AS max_hr,
+        COUNT(*) FILTER (WHERE isfinite(bpm)) AS total_readings,
+        COUNT(DISTINCT DATE(startDate)) FILTER (WHERE isfinite(bpm)) AS days_with_data,
+        COUNT(*) - total_readings AS excluded
+      FROM readings
     `;
+    const [avgHr, minHr, maxHr, readings, days, excluded] = await this.runQuery(query);
+    if (!readings && !excluded) return this.missingSection('Heart Rate', 'heart rate');
 
-    const data = await this.runQuery(query);
-    const [avgHr, minHr, maxHr, readings, days] = data.length ? data : [0, 0, 0, 0, 0];
-    if (Number(readings) === 0) {
-      return this.missingSection('Heart Rate', 'heart rate');
-    }
-
+    const summary = readings
+      ? `Average heart rate: ${avgHr} bpm (${minHr}-${maxHr} bpm) across ${dayCount(days)}`
+      : 'Heart rate unavailable';
     return {
       title: 'Heart Rate',
       data: {
@@ -184,47 +210,40 @@ export class HealthReportTool {
         totalReadings: readings,
         daysWithData: days
       },
-      summary: `Average heart rate: ${avgHr} bpm (${minHr}-${maxHr} bpm) across ${days} days`
+      summary: summary + (excluded ? `; excluded ${excluded} readings with invalid values or unsupported/missing units` : '')
     };
   }
 
-  private async generateActivitySection(
-    dateRange: { start: string; end: string }
-  ): Promise<ReportSection> {
-    const tables = await this.ensureTables(['hkquantitytypeidentifierstepcount']);
-    if (tables.length === 0) {
-      return this.missingSection('Activity', 'activity');
-    }
+  private async generateActivitySection(dateRange: DateRange): Promise<ReportSection> {
+    const [table] = await this.ensureTables(['hkquantitytypeidentifierstepcount']);
+    if (!table) return this.missingSection('Activity', 'activity');
 
     const query = `
-      SELECT
-        ROUND(AVG(daily_steps), 0) as avg_daily_steps,
-        ROUND(SUM(daily_steps), 0) as total_steps,
-        COUNT(*) as active_days
-      FROM (
-        SELECT
-          DATE(startDate) as date,
-          SUM(value) as daily_steps
-        FROM hkquantitytypeidentifierstepcount
-        WHERE DATE(startDate) BETWEEN '${dateRange.start}' AND '${dateRange.end}'
-        GROUP BY DATE(startDate)
+      WITH observations AS (
+        SELECT 'steps' AS metric, startDate, endDate,
+          CASE WHEN measurement_unit = 'count' THEN amount END AS reading
+        FROM (${await this.quantities(table, dateRange)})
       )
+      SELECT
+        ROUND(AVG(total), 0) AS avg_daily_steps,
+        CASE WHEN COUNT(total) = COUNT(*) THEN ROUND(SUM(total), 0) END AS total_steps,
+        COUNT(total) AS active_days,
+        COUNT(*) - active_days AS excluded,
+        BOOL_OR(has_overlap), BOOL_OR(invalid)
+      FROM (${DAILY_TOTALS})
     `;
+    const [avgSteps, totalSteps, activeDays, excluded, overlap, invalid] = await this.runQuery(query);
+    if (!activeDays && !excluded) return this.missingSection('Activity', 'activity');
 
-    const data = await this.runQuery(query);
-    const [avgSteps, totalSteps, activeDays] = data.length ? data : [0, 0, 0];
-    if (Number(activeDays) === 0) {
-      return this.missingSection('Activity', 'activity');
-    }
-
+    const average = activeDays
+      ? `Average ${Number(avgSteps).toLocaleString()} steps/day across ${dayCount(activeDays)}`
+      : 'Step average unavailable';
     return {
       title: 'Activity',
-      data: {
-        averageDailySteps: avgSteps,
-        totalSteps: totalSteps,
-        activeDays: activeDays
-      },
-      summary: `Average ${Number(avgSteps ?? 0).toLocaleString()} steps/day (${Number(totalSteps ?? 0).toLocaleString()} total)`
+      data: { averageDailySteps: avgSteps, totalSteps, activeDays },
+      summary: excluded
+        ? `${average}; total withheld; excluded ${dayCount(excluded)} (${exclusionReason(overlap, invalid)})`
+        : `${average} (${Number(totalSteps).toLocaleString()} total)`
     };
   }
 
@@ -358,44 +377,48 @@ export class HealthReportTool {
     };
   }
 
-  private async generateCaloriesSection(
-    dateRange: { start: string; end: string }
-  ): Promise<ReportSection> {
-    const tables = await this.ensureTables([
-      'hkquantitytypeidentifieractiveenergyburned',
-      'hkquantitytypeidentifierbasalenergyburned'
-    ]);
-    if (tables.length === 0) {
-      return this.missingSection('Calories', 'calories');
+  private async generateCaloriesSection(dateRange: DateRange): Promise<ReportSection> {
+    const active = 'hkquantitytypeidentifieractiveenergyburned';
+    const tables = await this.ensureTables([active, 'hkquantitytypeidentifierbasalenergyburned']);
+    if (tables.length === 0) return this.missingSection('Calories', 'calories');
+
+    const sources = [];
+    for (const table of tables) {
+      sources.push(`SELECT '${table === active ? 'active' : 'basal'}' AS metric,
+        startDate, endDate, ${KILOCALORIES} AS reading
+        FROM (${await this.quantities(table, dateRange)})`);
     }
 
-    const sources = tables.map(table => `
-          SELECT type, startDate, value FROM ${table}
-          WHERE DATE(startDate) BETWEEN '${dateRange.start}' AND '${dateRange.end}'
-    `);
-
+    // An absent component stays NULL, so only days with both contribute
+    // to the combined average. Never add averages with unequal coverage.
     const query = `
-      SELECT
-        ROUND(AVG(active_cal), 0) as avg_active_calories,
-        ROUND(AVG(basal_cal), 0) as avg_basal_calories,
-        ROUND(AVG(active_cal + basal_cal), 0) as avg_total_calories,
-        COUNT(*) as days_tracked
-      FROM (
-        SELECT
-          DATE(startDate) as date,
-          SUM(CASE WHEN type LIKE '%ActiveEnergyBurned%' THEN value ELSE 0 END) as active_cal,
-          SUM(CASE WHEN type LIKE '%BasalEnergyBurned%' THEN value ELSE 0 END) as basal_cal
-        FROM (${sources.join('\n          UNION ALL\n')})
-        GROUP BY DATE(startDate)
+      WITH observations AS (${sources.join('\nUNION ALL\n')}),
+      daily AS (${DAILY_TOTALS}),
+      paired AS (
+        SELECT day,
+          MAX(total) FILTER (WHERE metric = 'active') AS active_cal,
+          MAX(total) FILTER (WHERE metric = 'basal') AS basal_cal,
+          COUNT(*) FILTER (WHERE metric = 'active' AND total IS NULL) AS excluded_active,
+          COUNT(*) FILTER (WHERE metric = 'basal' AND total IS NULL) AS excluded_basal,
+          BOOL_OR(has_overlap) AS overlap_found, BOOL_OR(invalid) AS invalid_found
+        FROM daily GROUP BY day
       )
+      SELECT
+        ROUND(AVG(active_cal), 0), ROUND(AVG(basal_cal), 0), ROUND(AVG(active_cal + basal_cal), 0),
+        COUNT(active_cal), COUNT(basal_cal), COUNT(active_cal + basal_cal), COUNT(*),
+        SUM(excluded_active), SUM(excluded_basal), BOOL_OR(overlap_found), BOOL_OR(invalid_found)
+      FROM paired
     `;
+    const [
+      avgActive, avgBasal, avgTotal, activeDays, basalDays, pairedDays, days,
+      excludedActive, excludedBasal, overlap, invalid
+    ] = await this.runQuery(query);
+    if (!days) return this.missingSection('Calories', 'calories');
 
-    const data = await this.runQuery(query);
-    const [avgActive, avgBasal, avgTotal, daysTracked] = data.length ? data : [0, 0, 0, 0];
-    if (Number(daysTracked) === 0) {
-      return this.missingSection('Calories', 'calories');
-    }
-
+    const average = (value: number | null, count: bigint) =>
+      value === null ? 'unavailable' : `${value} kcal/day (${dayCount(count)})`;
+    const summary = `Daily calorie averages: active ${average(avgActive, activeDays)}, ` +
+      `basal ${average(avgBasal, basalDays)}, combined ${average(avgTotal, pairedDays)}`;
     return {
       title: 'Calories',
       data: {
@@ -403,7 +426,9 @@ export class HealthReportTool {
         averageBasalCalories: avgBasal,
         averageTotalCalories: avgTotal
       },
-      summary: `Average ${avgTotal} calories/day (${avgActive} active + ${avgBasal} basal)`
+      summary: overlap || invalid
+        ? `${summary}; excluded daily values: ${excludedActive} active, ${excludedBasal} basal (${exclusionReason(overlap, invalid)})`
+        : summary
     };
   }
 
