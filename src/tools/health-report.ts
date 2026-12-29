@@ -236,25 +236,38 @@ export class HealthReportTool {
       return this.missingSection('Sleep', 'sleep');
     }
 
-    // The stage lives in the value label, not in type, and the duration has to
-    // come from the timestamps - a category value is a label, not seconds.
-    // Matching '%asleep%' covers both HKCategoryValueSleepAnalysisAsleepCore and
-    // the bare asleepCore style, and excludes InBed and Awake rows.
+    // A nested stage may end before the next one starts, while an earlier
+    // record still covers both. Compare against *all* prior ends, not LAG.
+    // Touching intervals stay separate, preserving the start-date convention.
     const query = `
+      WITH asleep AS (
+        SELECT startDate, endDate,
+          MAX(endDate) OVER (
+            ORDER BY startDate ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+          ) AS prior_end
+        FROM hkcategorytypeidentifiersleepanalysis
+        WHERE LOWER(valueText) LIKE '%asleep%'
+          AND endDate > startDate
+          AND DATE(startDate) BETWEEN '${dateRange.start}' AND '${dateRange.end}'
+      ), grouped AS (
+        SELECT endDate,
+          MAX(startDate) FILTER (WHERE prior_end IS NULL OR startDate >= prior_end)
+            OVER (ORDER BY startDate) AS sleep_start
+        FROM asleep
+      ), intervals AS (
+        SELECT sleep_start, MAX(endDate) AS sleep_end
+        FROM grouped GROUP BY sleep_start
+      ), nights AS (
+        SELECT DATE(sleep_start) AS night,
+          SUM(DATE_DIFF('second', sleep_start, sleep_end)) / 3600.0 AS total_hours
+        FROM intervals GROUP BY night
+      )
       SELECT
         ROUND(AVG(total_hours), 1) as avg_sleep_hours,
         ROUND(MIN(total_hours), 1) as min_sleep_hours,
         ROUND(MAX(total_hours), 1) as max_sleep_hours,
         COUNT(*) as nights_tracked
-      FROM (
-        SELECT
-          DATE(startDate) as night,
-          SUM(DATE_DIFF('second', startDate, endDate)) / 3600.0 as total_hours
-        FROM hkcategorytypeidentifiersleepanalysis
-        WHERE LOWER(valueText) LIKE '%asleep%'
-          AND DATE(startDate) BETWEEN '${dateRange.start}' AND '${dateRange.end}'
-        GROUP BY DATE(startDate)
-      )
+      FROM nights
     `;
 
     const data = await this.runQuery(query);

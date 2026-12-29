@@ -328,3 +328,44 @@ describe('HealthReportTool workout kind exclusion', () => {
     rmSync(kindDir, { recursive: true, force: true });
   });
 });
+
+async function customReport(write: (dir: string) => void) {
+  const dir = mkdtempSync(join(tmpdir(), 'health-report-accuracy-'));
+  const database = new HealthDataDB({ dataDir: dir, maxMemoryMB: 512 });
+  try {
+    write(dir);
+    await database.initialize();
+    const catalog = new FileCatalog(dir, defaultRegistry());
+    await catalog.initialize();
+    const loader = new TableLoader(database, catalog);
+    return await new HealthReportTool(database, new QueryCache(100), catalog, loader).execute({
+      report_type: 'custom', start_date: '2025-01-01', end_date: '2025-01-03'
+    });
+  } finally {
+    await database.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('sleep unions nested, duplicate and overlapping stages but not adjacent start dates', async () => {
+  const result = await customReport(dir => {
+    const sleep = 'HKCategoryTypeIdentifierSleepAnalysis';
+    writeCsv(dir, `${sleep}.csv`, CATEGORY_HEADER, [
+      `${sleep},Watch,,,,2025-01-01 22:00:00 +0000,2025-01-02 02:00:00 +0000,asleep`,
+      `${sleep},Phone,,,,2025-01-01 22:00:00 +0000,2025-01-02 02:00:00 +0000,asleep`,
+      `${sleep},Watch,,,,2025-01-01 23:00:00 +0000,2025-01-02 00:00:00 +0000,asleepCore`,
+      `${sleep},Watch,,,,2025-01-02 01:00:00 +0000,2025-01-02 04:00:00 +0000,asleepREM`,
+      `${sleep},Watch,,,,2025-01-02 04:00:00 +0000,2025-01-02 05:00:00 +0000,asleepDeep`,
+      `${sleep},Watch,,,,2025-01-02 05:00:00 +0000,2025-01-02 08:00:00 +0000,awake`,
+      `${sleep},Watch,,,,2025-01-02 10:00:00 +0000,2025-01-02 09:00:00 +0000,asleep`,
+      `${sleep},Watch,,,,2025-01-03 01:00:00 +0000,2025-01-03 01:00:00 +0000,asleep`,
+      `${sleep},Watch,,,,2025-01-03 02:00:00 +0000,,asleep`,
+      `${sleep},Watch,,,,2025-01-03 03:00:00 +0000,2025-01-03 07:00:00 +0000,inBed`
+    ]);
+  });
+  const data = sectionByTitle(result, 'Sleep').data;
+  expect(Number(data.nightsTracked)).toBe(2);
+  expect(data.minimumHours).toBe(1);
+  expect(data.maximumHours).toBe(6);
+  expect(data.averageHours).toBe(3.5);
+});
