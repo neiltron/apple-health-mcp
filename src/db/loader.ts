@@ -44,6 +44,10 @@ export class TableLoader {
       throw new Error(`Table ${tableName} has no importer in the catalog`);
     }
 
+    // A refresh may replace this path while the importer runs. Neither rows
+    // nor errors from the obsolete path apply to its replacement. Returning
+    // without marking it loaded lets all waiters retry the current path.
+    const isCurrent = () => this.catalog.getEntry(tableName)?.path === entry.path;
     try {
       // The importer owns materialization and returns the stored row count;
       // the loader owns lifecycle state. A file with no readable rows still
@@ -55,14 +59,14 @@ export class TableLoader {
         path: entry.path,
         kind: entry.kind ?? 'other'
       });
-      if (this.catalog.getEntry(tableName)?.path === entry.path) {
+      if (isCurrent()) {
         this.catalog.markLoaded(tableName, rowCount);
       }
     } catch (error) {
       // Clean up on error. There is no staging table, so the partially created
       // final table is the only thing that can be left behind.
       await this.db.run(`DROP TABLE IF EXISTS ${tableName}`);
-      if (this.catalog.getEntry(tableName)?.path === entry.path) {
+      if (isCurrent()) {
         throw new Error(`Failed to load table ${tableName}: ${error}`);
       }
     }

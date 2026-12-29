@@ -578,21 +578,24 @@ describe('TableLoader concurrent lifecycle', () => {
     expect(await database.execute(`FROM ${name} SELECT value`)).toEqual([{ value: 1200 }]);
   });
 
-  test('a refresh during import cannot credit old rows to a replacement path', async () => {
-    const load = importer.load.bind(importer);
-    importer.load = async (connection, table) => {
-      const count = await load(connection, table);
-      if (table.path.endsWith(`${metric}.csv`)) {
-        rmSync(table.path);
-        writeCsv(dir, `${metric}_2025-01-01.csv`, 'startDate,unit,value', [row, row]);
-        await files.refresh();
-      }
-      return count;
-    };
-    await tables.ensureTableLoaded(name);
-    expect(files.getEntry(name)?.rowCount).toBe(2);
-    expect(await database.execute(`FROM ${name}`)).toHaveLength(2);
-  });
+  for (const outcome of ['success', 'failure']) {
+    test(`a refresh during import retries the new path after obsolete ${outcome}`, async () => {
+      const load = importer.load.bind(importer);
+      importer.load = async (connection, table) => {
+        const count = await load(connection, table);
+        if (table.path.endsWith(`${metric}.csv`)) {
+          rmSync(table.path);
+          writeCsv(dir, `${metric}_2025-01-01.csv`, 'startDate,unit,value', [row, row]);
+          await files.refresh();
+          if (outcome === 'failure') throw new Error('failure reading old path');
+        }
+        return count;
+      };
+      await tables.ensureTableLoaded(name);
+      expect(files.getEntry(name)?.rowCount).toBe(2);
+      expect(await database.execute(`FROM ${name}`)).toHaveLength(2);
+    });
+  }
 });
 
 // Kept last in the file: the rescan test corrupts a fixture CSV on disk.
