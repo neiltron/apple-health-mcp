@@ -136,12 +136,13 @@ engine defects, and writes to the data directory.
 
 `health_query` and `health_report` share a bounded in-memory SQL result cache.
 After loading the required tables, both tools check the loader's generation.
-Every load or eviction attempt advances it on completion, even if an import
-fails or is superseded: the old table may already have been dropped. The next
-lookup clears the entire cache, since joins and metadata queries can observe
-changes beyond a single named table. While any load or drop is underway,
-requests bypass the cache. A query that finishes in a different generation
-returns its rows to its caller without caching them.
+The generation advances when a load or drop finishes. Skipped evictions do
+not count, but failed and superseded imports do: the old table may already
+have been dropped. The next lookup after a generation change clears the
+entire cache, since joins and metadata queries can observe changes beyond a
+single named table. While any load or drop is underway, requests bypass the
+cache. A query that finishes in a different generation returns its rows to
+its caller without caching them.
 
 For example, when `health_schema` loads a new dated StepCount CSV in place of
 the previous one, identical SQL immediately uses the new rows. A catalog scan

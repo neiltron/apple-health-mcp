@@ -95,6 +95,7 @@ export class QueryCache {
     params?: any
   ): Promise<QueryResult> {
     const generation = source.generation;
+    // Null means tables are changing: neither read nor populate the cache.
     if (generation === null) return executor();
     if (this.generation !== generation) {
       this.clear();
