@@ -2,7 +2,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FileCatalog, projectTableInfo } from './catalog';
+import { FileCatalog, projectTableInfo, readTablesResource } from './catalog';
 import { defaultRegistry } from '../importers';
 import { ImporterRegistry, MultipleFormatsError } from '../importers/registry';
 import { SimpleCsvImporter } from '../importers/simple-csv/importer';
@@ -184,65 +184,137 @@ describe('FileCatalog entry metadata', () => {
   });
 });
 
-function fakeClaimingImporter(): FormatImporter {
-  return {
+type FakeImporterMode = 'quiet' | 'claim' | 'throw';
+
+function makeToggleableImporter(initialMode: FakeImporterMode) {
+  let mode: FakeImporterMode = initialMode;
+  const importer: FormatImporter = {
     id: 'fake-json',
     displayName: 'Fake JSON Export',
-    detect: async () => ({ claimed: true, tables: [] }),
+    detect: async () => {
+      if (mode === 'throw') throw new Error('disk on fire');
+      return { claimed: mode === 'claim', tables: [] };
+    },
     load: async () => 0
+  };
+  return {
+    importer,
+    setMode: (next: FakeImporterMode) => {
+      mode = next;
+    }
   };
 }
 
 describe('FileCatalog multi-format conflict', () => {
-  test('records a typed conflict, keeps the catalog, and clears on a clean scan', async () => {
+  test('startup conflict persists across unrelated scan errors, keeps health://tables unchanged, and clears on a single-format scan', async () => {
+    const mixedDir = mkdtempSync(join(tmpdir(), 'health-catalog-startup-conflict-'));
+    try {
+      writeCsv(mixedDir, 'HKQuantityTypeIdentifierHeartRate.csv', QUANTITY_HEADER, [quantityRow()]);
+
+      const fake = makeToggleableImporter('claim');
+      const registry = new ImporterRegistry([new SimpleCsvImporter(), fake.importer]);
+      const mixedCatalog = new FileCatalog(mixedDir, registry);
+
+      // Startup finds multiple formats: catalog stays empty and conflict is recorded.
+      await expect(mixedCatalog.initialize()).rejects.toThrow(MultipleFormatsError);
+      expect(mixedCatalog.getAllTables()).toEqual([]);
+
+      const conflict = mixedCatalog.getScanConflict();
+      expect(conflict?.formats).toEqual(['Simple Health Export CSV', 'Fake JSON Export']);
+      expect(conflict?.message).toContain('separate directories');
+
+      // health://tables keeps its exact { totalTables, tables } contract during a conflict.
+      const tablesDuringConflict = await readTablesResource(mixedCatalog);
+      expect(Object.keys(tablesDuringConflict).sort()).toEqual(['tables', 'totalTables']);
+      expect(tablesDuringConflict).toEqual({ totalTables: 0, tables: [] });
+      expect(mixedCatalog.getScanConflict()).toEqual(conflict);
+
+      // An unrelated scan error does not clear the recorded conflict.
+      fake.setMode('throw');
+      await expect(mixedCatalog.refresh()).rejects.toThrow('Failed to catalog');
+      expect(mixedCatalog.getScanConflict()).toEqual(conflict);
+
+      const tablesDuringError = await readTablesResource(mixedCatalog);
+      expect(Object.keys(tablesDuringError).sort()).toEqual(['tables', 'totalTables']);
+      expect(tablesDuringError).toEqual({ totalTables: 0, tables: [] });
+      expect(mixedCatalog.getScanConflict()).toEqual(conflict);
+
+      // A subsequent single-format scan clears the conflict and populates the catalog.
+      fake.setMode('quiet');
+      await mixedCatalog.refresh();
+      expect(mixedCatalog.getScanConflict()).toBeNull();
+      expect(mixedCatalog.getAllTables()).toEqual(['hkquantitytypeidentifierheartrate']);
+
+      const tablesAfterRecovery = await readTablesResource(mixedCatalog);
+      expect(Object.keys(tablesAfterRecovery).sort()).toEqual(['tables', 'totalTables']);
+      expect(tablesAfterRecovery).toEqual({
+        totalTables: 1,
+        tables: [{ name: 'hkquantitytypeidentifierheartrate', loaded: false, rowCount: null }]
+      });
+    } finally {
+      rmSync(mixedDir, { recursive: true, force: true });
+    }
+  });
+
+  test('conflict after a valid scan keeps the existing catalog and health://tables contract, survives unrelated scan errors, and clears on a single-format scan', async () => {
     const mixedDir = mkdtempSync(join(tmpdir(), 'health-catalog-mixed-'));
-    writeCsv(mixedDir, 'HKQuantityTypeIdentifierHeartRate.csv', QUANTITY_HEADER, [quantityRow()]);
+    try {
+      writeCsv(mixedDir, 'HKQuantityTypeIdentifierHeartRate.csv', QUANTITY_HEADER, [quantityRow()]);
 
-    const fake = fakeClaimingImporter();
-    let fakeMode: 'quiet' | 'claim' | 'throw' = 'quiet';
-    const toggleableFake: FormatImporter = {
-      ...fake,
-      detect: async () => {
-        if (fakeMode === 'throw') throw new Error('disk on fire');
-        return { claimed: fakeMode === 'claim', tables: [] };
-      }
-    };
-    const registry = new ImporterRegistry([new SimpleCsvImporter(), toggleableFake]);
-    const mixedCatalog = new FileCatalog(mixedDir, registry);
+      const fake = makeToggleableImporter('quiet');
+      const registry = new ImporterRegistry([new SimpleCsvImporter(), fake.importer]);
+      const mixedCatalog = new FileCatalog(mixedDir, registry);
 
-    // Clean scan first: catalog populated, no conflict.
-    await mixedCatalog.initialize();
-    expect(mixedCatalog.getScanConflict()).toBeNull();
-    expect(mixedCatalog.getAllTables()).toContain('hkquantitytypeidentifierheartrate');
+      // Clean scan first: catalog populated, no conflict.
+      await mixedCatalog.initialize();
+      expect(mixedCatalog.getScanConflict()).toBeNull();
+      expect(mixedCatalog.getAllTables()).toEqual(['hkquantitytypeidentifierheartrate']);
 
-    // A second format appears: refresh fails, catalog and loaded state kept,
-    // conflict recorded with both display names.
-    mixedCatalog.markLoaded('hkquantitytypeidentifierheartrate', 3);
-    fakeMode = 'claim';
-    await expect(mixedCatalog.refresh()).rejects.toThrow(MultipleFormatsError);
+      // A second format appears along with a new CSV: refresh fails, existing
+      // catalog and loaded state are kept untouched, and the conflict is recorded.
+      mixedCatalog.markLoaded('hkquantitytypeidentifierheartrate', 3);
+      writeCsv(mixedDir, 'HKQuantityTypeIdentifierStepCount.csv', QUANTITY_HEADER, [quantityRow()]);
+      fake.setMode('claim');
+      await expect(mixedCatalog.refresh()).rejects.toThrow(MultipleFormatsError);
 
-    const conflict = mixedCatalog.getScanConflict();
-    expect(conflict?.formats).toEqual(['Simple Health Export CSV', 'Fake JSON Export']);
-    expect(conflict?.message).toContain('separate directories');
-    expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.loaded).toBe(true);
+      const conflict = mixedCatalog.getScanConflict();
+      expect(conflict?.formats).toEqual(['Simple Health Export CSV', 'Fake JSON Export']);
+      expect(conflict?.message).toContain('separate directories');
+      expect(mixedCatalog.getAllTables()).toEqual(['hkquantitytypeidentifierheartrate']);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.loaded).toBe(true);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.rowCount).toBe(3);
 
-    // A later scan failure with a different cause supersedes the conflict:
-    // the status reflects the most recent scan outcome, so a fixed conflict
-    // is not still reported while an unrelated failure is the real problem.
-    fakeMode = 'throw';
-    await expect(mixedCatalog.refresh()).rejects.toThrow('Failed to catalog');
-    expect(mixedCatalog.getScanConflict()).toBeNull();
+      // health://tables keeps the existing tables and unchanged response fields.
+      const tablesDuringConflict = await readTablesResource(mixedCatalog);
+      expect(Object.keys(tablesDuringConflict).sort()).toEqual(['tables', 'totalTables']);
+      expect(tablesDuringConflict).toEqual({
+        totalTables: 1,
+        tables: [{ name: 'hkquantitytypeidentifierheartrate', loaded: true, rowCount: 3 }]
+      });
+      expect(mixedCatalog.getScanConflict()).toEqual(conflict);
 
-    // A still-present conflict re-records on the next completed detection.
-    fakeMode = 'claim';
-    await expect(mixedCatalog.refresh()).rejects.toThrow(MultipleFormatsError);
-    expect(mixedCatalog.getScanConflict()?.formats).toContain('Fake JSON Export');
+      // A later scan failure with a different cause must not clear the conflict
+      // or disturb the existing catalog.
+      fake.setMode('throw');
+      await expect(mixedCatalog.refresh()).rejects.toThrow('Failed to catalog');
+      expect(mixedCatalog.getScanConflict()).toEqual(conflict);
+      expect(mixedCatalog.getAllTables()).toEqual(['hkquantitytypeidentifierheartrate']);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.loaded).toBe(true);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.rowCount).toBe(3);
 
-    // Removing the second format clears the conflict on the next scan.
-    fakeMode = 'quiet';
-    await mixedCatalog.refresh();
-    expect(mixedCatalog.getScanConflict()).toBeNull();
-
-    rmSync(mixedDir, { recursive: true, force: true });
+      // Removing the second format clears the conflict on the next single-format
+      // scan, preserves previously loaded state, and picks up newly added tables.
+      fake.setMode('quiet');
+      await mixedCatalog.refresh();
+      expect(mixedCatalog.getScanConflict()).toBeNull();
+      expect(mixedCatalog.getAllTables().sort()).toEqual([
+        'hkquantitytypeidentifierheartrate',
+        'hkquantitytypeidentifierstepcount'
+      ]);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.loaded).toBe(true);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.rowCount).toBe(3);
+    } finally {
+      rmSync(mixedDir, { recursive: true, force: true });
+    }
   });
 });

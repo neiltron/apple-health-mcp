@@ -10,6 +10,7 @@ import { HealthSchemaTool } from './health-schema';
 import { writeCsv, formatTimestamp, daysAgo } from '../test-helpers/csv-fixtures';
 import { ImporterRegistry } from '../importers/registry';
 import { SimpleCsvImporter } from '../importers/simple-csv/importer';
+import type { FormatImporter } from '../importers/types';
 
 const RECENT_HEART_RATE_ROWS = 120;
 const OLD_HEART_RATE_ROWS = 5;
@@ -307,41 +308,148 @@ describe('HealthSchemaTool workout classification', () => {
   });
 });
 
+type FakeImporterMode = 'quiet' | 'claim' | 'throw';
+
+function makeToggleableImporter(initialMode: FakeImporterMode) {
+  let mode: FakeImporterMode = initialMode;
+  const importer: FormatImporter = {
+    id: 'fake-json',
+    displayName: 'Fake JSON Export',
+    detect: async () => {
+      if (mode === 'throw') throw new Error('disk on fire');
+      return { claimed: mode === 'claim', tables: [] };
+    },
+    load: async () => 0
+  };
+  return {
+    importer,
+    setMode: (next: FakeImporterMode) => {
+      mode = next;
+    }
+  };
+}
+
 describe('HealthSchemaTool with a mixed-format directory', () => {
-  test('surfaces the multi-format conflict instead of the empty-directory hint', async () => {
-    const mixedDir = mkdtempSync(join(tmpdir(), 'health-schema-mixed-'));
-    const stamp = formatTimestamp(daysAgo(1));
-    writeCsv(
-      mixedDir,
-      'HKQuantityTypeIdentifierHeartRate.csv',
-      'type,sourceName,sourceVersion,productType,device,startDate,endDate,unit,value',
-      [`HKQuantityTypeIdentifierHeartRate,Apple Watch,10.0,Watch7,1,${stamp},${stamp},count/min,72`]
-    );
-
-    const fakeImporter = {
-      id: 'fake-json',
-      displayName: 'Fake JSON Export',
-      detect: async () => ({ claimed: true, tables: [] }),
-      load: async () => 0
-    };
+  test('reports a startup conflict with error and suggestion across unrelated scan errors until a single-format scan succeeds', async () => {
+    const mixedDir = mkdtempSync(join(tmpdir(), 'health-schema-startup-conflict-'));
     const mixedDb = new HealthDataDB({ dataDir: mixedDir, maxMemoryMB: 512 });
-    await mixedDb.initialize();
-    const mixedCatalog = new FileCatalog(
-      mixedDir,
-      new ImporterRegistry([new SimpleCsvImporter(), fakeImporter])
-    );
-    // Startup conflict: the server's degrade-don't-die handler swallows this.
-    await mixedCatalog.initialize().catch(() => {});
-    const mixedLoader = new TableLoader(mixedDb, mixedCatalog);
+    try {
+      const stamp = formatTimestamp(daysAgo(1));
+      writeCsv(
+        mixedDir,
+        'HKQuantityTypeIdentifierHeartRate.csv',
+        'type,sourceName,sourceVersion,productType,device,startDate,endDate,unit,value',
+        [`HKQuantityTypeIdentifierHeartRate,Apple Watch,10.0,Watch7,1,${stamp},${stamp},count/min,72`]
+      );
 
-    const result = await new HealthSchemaTool(mixedDb, mixedCatalog, mixedLoader).execute();
+      const fake = makeToggleableImporter('claim');
+      await mixedDb.initialize();
+      const mixedCatalog = new FileCatalog(
+        mixedDir,
+        new ImporterRegistry([new SimpleCsvImporter(), fake.importer])
+      );
+      // Startup conflict: the server's degrade-don't-die handler swallows this.
+      await mixedCatalog.initialize().catch(() => {});
+      const mixedLoader = new TableLoader(mixedDb, mixedCatalog);
+      const schemaTool = new HealthSchemaTool(mixedDb, mixedCatalog, mixedLoader);
 
-    expect(result.error).toContain('Simple Health Export CSV');
-    expect(result.error).toContain('Fake JSON Export');
-    expect(result.suggestion).toContain('separate directories');
-    expect(result.suggestion).not.toContain('Check that HEALTH_DATA_DIR contains CSV files');
+      const startupResult = await schemaTool.execute();
+      expect(Object.keys(startupResult).sort()).toEqual(['error', 'suggestion']);
+      expect(startupResult.error).toContain('Simple Health Export CSV');
+      expect(startupResult.error).toContain('Fake JSON Export');
+      expect(startupResult.suggestion).toContain('separate directories');
+      expect(startupResult.suggestion).not.toContain('Check that HEALTH_DATA_DIR contains CSV files');
+      expect(startupResult.scanWarning).toBeUndefined();
 
-    await mixedDb.close();
-    rmSync(mixedDir, { recursive: true, force: true });
+      // A different scan error keeps the recorded conflict visible rather than
+      // falling back to the generic empty-directory hint.
+      fake.setMode('throw');
+      const afterOtherError = await schemaTool.execute();
+      expect(Object.keys(afterOtherError).sort()).toEqual(['error', 'suggestion']);
+      expect(afterOtherError.error).toContain('Simple Health Export CSV');
+      expect(afterOtherError.error).toContain('Fake JSON Export');
+      expect(afterOtherError.suggestion).toContain('separate directories');
+
+      // Once only one format remains, health_schema clears the conflict and
+      // returns the normal schema response.
+      fake.setMode('quiet');
+      const recovered = await schemaTool.execute();
+      expect(recovered.error).toBeUndefined();
+      expect(recovered.suggestion).toBeUndefined();
+      expect(recovered.scanWarning).toBeUndefined();
+      expect(recovered.availableTables).toEqual(['hkquantitytypeidentifierheartrate']);
+    } finally {
+      await mixedDb.close();
+      rmSync(mixedDir, { recursive: true, force: true });
+    }
+  });
+
+  test('reports a conflict after a valid scan with error and suggestion instead of scanWarning while keeping the catalog', async () => {
+    const mixedDir = mkdtempSync(join(tmpdir(), 'health-schema-post-valid-conflict-'));
+    const mixedDb = new HealthDataDB({ dataDir: mixedDir, maxMemoryMB: 512 });
+    try {
+      const stamp = formatTimestamp(daysAgo(1));
+      writeCsv(
+        mixedDir,
+        'HKQuantityTypeIdentifierHeartRate.csv',
+        'type,sourceName,sourceVersion,productType,device,startDate,endDate,unit,value',
+        [`HKQuantityTypeIdentifierHeartRate,Apple Watch,10.0,Watch7,1,${stamp},${stamp},count/min,72`]
+      );
+
+      const fake = makeToggleableImporter('quiet');
+      await mixedDb.initialize();
+      const mixedCatalog = new FileCatalog(
+        mixedDir,
+        new ImporterRegistry([new SimpleCsvImporter(), fake.importer])
+      );
+      await mixedCatalog.initialize();
+      const mixedLoader = new TableLoader(mixedDb, mixedCatalog);
+      const schemaTool = new HealthSchemaTool(mixedDb, mixedCatalog, mixedLoader);
+
+      // First scan succeeds and populates + loads the heart rate table.
+      const initial = await schemaTool.execute();
+      expect(initial.error).toBeUndefined();
+      expect(initial.availableTables).toEqual(['hkquantitytypeidentifierheartrate']);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.loaded).toBe(true);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.rowCount).toBe(1);
+
+      // A second format appears: health_schema reports error + suggestion (not
+      // scanWarning) while keeping the previously cataloged table intact.
+      fake.setMode('claim');
+      const conflictResult = await schemaTool.execute();
+      expect(Object.keys(conflictResult).sort()).toEqual(['error', 'suggestion']);
+      expect(conflictResult.error).toContain('Simple Health Export CSV');
+      expect(conflictResult.error).toContain('Fake JSON Export');
+      expect(conflictResult.suggestion).toContain('separate directories');
+      expect(conflictResult.scanWarning).toBeUndefined();
+      expect(conflictResult.availableTables).toBeUndefined();
+      expect(mixedCatalog.getAllTables()).toEqual(['hkquantitytypeidentifierheartrate']);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.loaded).toBe(true);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.rowCount).toBe(1);
+
+      // An unrelated scan error does not clear the conflict or drop the catalog.
+      fake.setMode('throw');
+      const afterOtherError = await schemaTool.execute();
+      expect(Object.keys(afterOtherError).sort()).toEqual(['error', 'suggestion']);
+      expect(afterOtherError.error).toContain('Simple Health Export CSV');
+      expect(afterOtherError.error).toContain('Fake JSON Export');
+      expect(afterOtherError.suggestion).toContain('separate directories');
+      expect(mixedCatalog.getAllTables()).toEqual(['hkquantitytypeidentifierheartrate']);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.loaded).toBe(true);
+
+      // Once a single-format scan succeeds again, the conflict clears and the
+      // normal schema returns with the preserved table state.
+      fake.setMode('quiet');
+      const recovered = await schemaTool.execute();
+      expect(recovered.error).toBeUndefined();
+      expect(recovered.suggestion).toBeUndefined();
+      expect(recovered.scanWarning).toBeUndefined();
+      expect(recovered.availableTables).toEqual(['hkquantitytypeidentifierheartrate']);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.loaded).toBe(true);
+      expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.rowCount).toBe(1);
+    } finally {
+      await mixedDb.close();
+      rmSync(mixedDir, { recursive: true, force: true });
+    }
   });
 });

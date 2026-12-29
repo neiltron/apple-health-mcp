@@ -36,8 +36,10 @@ such as export dates are removed from the table name during detection.
 
 The registry enforces one format per data directory. When two importers claim
 files in the same scan, the catalog records a typed conflict — surfaced
-through `health_schema` with the fix (split the directories) — and keeps its
-previous state rather than picking a winner.
+through `health_schema` with `error` and `suggestion` (split the directories)
+— and keeps its previous state rather than picking a winner. The conflict
+stays recorded across unrelated scan failures until a single-format scan
+succeeds; `health://tables` keeps its `{ totalTables, tables }` response shape.
 
 ### Catalog and lazy loading
 

@@ -4,8 +4,8 @@ import type { TableKind } from '../importers/types';
 import { MultipleFormatsError } from '../importers/registry';
 
 // Recorded when a scan finds more than one export format in the data
-// directory. Retained so tools can show the actionable message instead of the
-// generic empty-catalog hint; cleared by the next successful scan.
+// directory. Retained across unrelated scan failures so tools keep reporting
+// the actionable conflict until a single-format scan succeeds.
 export interface ScanConflict {
   formats: string[];
   message: string;
@@ -13,6 +13,11 @@ export interface ScanConflict {
 
 interface CatalogTableInfo {
   [tableName: string]: CatalogEntry;
+}
+
+interface TablesResource {
+  totalTables: number;
+  tables: Array<{ name: string; loaded: boolean; rowCount: number | null }>;
 }
 
 // Serialization for the health://tables resource. Catalog entries also hold
@@ -28,6 +33,22 @@ export function projectTableInfo(
       rowCount: entry.rowCount
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// Payload for the health://tables resource. Refreshes best-effort so files
+// added after startup appear, while keeping the response shape unchanged even
+// when a refresh fails or detects multiple formats.
+export async function readTablesResource(catalog: FileCatalog): Promise<TablesResource> {
+  try {
+    await catalog.refresh();
+  } catch {
+    // keep the existing catalog
+  }
+  const tables = projectTableInfo(catalog.getTableInfo());
+  return {
+    totalTables: tables.length,
+    tables
+  };
 }
 
 export class FileCatalog {
@@ -65,11 +86,8 @@ export class FileCatalog {
         this.scanConflict = { formats: error.formats, message: error.message };
         throw error;
       }
-      // A non-conflict failure supersedes any recorded conflict: the status
-      // always reflects the most recent scan outcome. Clearing is non-lossy —
-      // a conflict that still exists re-records on the next completed
-      // detection.
-      this.scanConflict = null;
+      // Keep any recorded format conflict intact on unrelated scan failures;
+      // only a subsequent single-format scan clears it.
       throw new Error(`Failed to catalog health data files: ${error}`);
     }
 
