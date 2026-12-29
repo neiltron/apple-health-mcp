@@ -1,10 +1,12 @@
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HealthDataDB } from './database';
 import { FileCatalog } from './catalog';
 import { defaultRegistry } from '../importers';
+import { ImporterRegistry } from '../importers/registry';
+import { SimpleCsvImporter } from '../importers/simple-csv/importer';
 import { TableLoader } from './loader';
 import {
   writeCsv,
@@ -499,6 +501,97 @@ describe('TableLoader workout tables', () => {
     const names = columns.map((col: any) => String(col.column_name).toLowerCase());
     expect(names).not.toContain('value');
     expect(names).not.toContain('valuetext');
+  });
+});
+
+describe('TableLoader concurrent lifecycle', () => {
+  const metric = 'HKQuantityTypeIdentifierStepCount';
+  const name = metric.toLowerCase();
+  const row = '2020-01-01 12:00:00 +0000,count,1200';
+  let dir: string;
+  let database: HealthDataDB;
+  let importer: SimpleCsvImporter;
+  let files: FileCatalog;
+  let tables: TableLoader;
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'health-loader-concurrent-'));
+    writeCsv(dir, `${metric}.csv`, 'startDate,unit,value', [row]);
+    database = new HealthDataDB({ dataDir: dir, maxMemoryMB: 512 });
+    await database.initialize();
+    importer = new SimpleCsvImporter();
+    files = new FileCatalog(dir, new ImporterRegistry([importer]));
+    await files.initialize();
+    tables = new TableLoader(database, files);
+  });
+
+  afterEach(async () => {
+    await database.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('shares one cold load across casings and skips eviction during the load', async () => {
+    let loads = 0;
+    const load = importer.load.bind(importer);
+    importer.load = async (connection, table) => {
+      loads++;
+      const count = await load(connection, table);
+      await tables.unloadTable(name);
+      return count;
+    };
+    const results = await Promise.allSettled([
+      tables.ensureTableLoaded(metric), tables.ensureTableLoaded(name)
+    ]);
+    expect(loads).toBe(1);
+    expect(results.map(result => result.status)).toEqual(['fulfilled', 'fulfilled']);
+    expect(await database.execute(`FROM ${name} SELECT value`)).toEqual([{ value: 1200 }]);
+  });
+
+  test('shares failure, cleans up the partial table and permits a retry', async () => {
+    let loads = 0;
+    const load = importer.load.bind(importer);
+    importer.load = async (connection, table) => {
+      loads++;
+      const count = await load(connection, table);
+      if (loads === 1) throw new Error('injected after creation');
+      return count;
+    };
+    const results = await Promise.allSettled([
+      tables.ensureTableLoaded(name), tables.ensureTableLoaded(name)
+    ]);
+    expect(loads).toBe(1);
+    for (const result of results) {
+      expect(result.status).toBe('rejected');
+      if (result.status === 'rejected') expect(result.reason.message).toContain('injected after creation');
+    }
+    expect(files.getLoadedTables()).toEqual([]);
+    expect(await database.execute('SHOW TABLES')).toEqual([]);
+    await tables.ensureTableLoaded(name);
+    expect(loads).toBe(2);
+    expect(files.getEntry(name)?.rowCount).toBe(1);
+  });
+
+  test('a request during eviction waits for the drop and reloads', async () => {
+    await tables.ensureTableLoaded(name);
+    await Promise.all([tables.unloadTable(metric), tables.ensureTableLoaded(name)]);
+    expect(files.getLoadedTables()).toEqual([name]);
+    expect(await database.execute(`FROM ${name} SELECT value`)).toEqual([{ value: 1200 }]);
+  });
+
+  test('a refresh during import cannot credit old rows to a replacement path', async () => {
+    const load = importer.load.bind(importer);
+    importer.load = async (connection, table) => {
+      const count = await load(connection, table);
+      if (table.path.endsWith(`${metric}.csv`)) {
+        rmSync(table.path);
+        writeCsv(dir, `${metric}_2025-01-01.csv`, 'startDate,unit,value', [row, row]);
+        await files.refresh();
+      }
+      return count;
+    };
+    await tables.ensureTableLoaded(name);
+    expect(files.getEntry(name)?.rowCount).toBe(2);
+    expect(await database.execute(`FROM ${name}`)).toHaveLength(2);
   });
 });
 

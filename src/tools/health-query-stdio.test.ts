@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { writeCsv } from '../test-helpers/csv-fixtures';
 
 type JsonRpcValue = string | number | boolean | null | JsonRpcObject | JsonRpcValue[];
 
@@ -185,6 +186,37 @@ describe('built MCP stdio query guardrails', () => {
       expect(record.jsonrpc).toBe('2.0');
       expect(line).not.toContain(marker);
       expect(line.toLowerCase()).not.toContain('querylog');
+    }
+  }, 20_000);
+
+  test('concurrent cold requests can both read StepCount', async () => {
+    writeCsv(dataDir, 'HKQuantityTypeIdentifierStepCount.csv', 'startDate,unit,value', [
+      '2020-01-01 12:00:00 +0000,count,1200'
+    ]);
+    const child = spawn('node', [serverPath], {
+      env: { ...process.env, HEALTH_DATA_DIR: dataDir, MAX_MEMORY_MB: '512' },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    child.stderr.resume();
+    const session = protocolSession(child);
+    try {
+      const initialized = await session.request(1, 'initialize', {
+        protocolVersion: '2025-06-18', capabilities: {},
+        clientInfo: { name: 'cold-load-test', version: '1.0.0' }
+      });
+      expect(initialized.error).toBeUndefined();
+      session.send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
+
+      const responses = await Promise.all([2, 3].map(id => session.request(id, 'tools/call', {
+        name: 'health_query',
+        arguments: { query: 'SELECT value FROM HKQuantityTypeIdentifierStepCount', format: 'csv' }
+      })));
+      for (const response of responses) {
+        expect(response.error).toBeUndefined();
+        expect(response.result).toMatchObject({ content: [{ type: 'text', text: 'value\n1200' }] });
+      }
+    } finally {
+      await stopChild(child);
     }
   }, 20_000);
 

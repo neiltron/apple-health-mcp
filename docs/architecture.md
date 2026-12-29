@@ -139,9 +139,12 @@ projection matches the quantity, category, or workout shape it was given. Stagin
 VARCHAR rows in a separate table beforehand would hold two copies resident and
 roughly double peak memory for a large export.
 
-A failed load drops the partially created table and raises. The failure
-propagates to the calling tool rather than leaving an empty table that looks
-like an export with no data.
+Concurrent requests for the same canonical table share one import, including
+failure cleanup. A failed load drops the partially created table and raises
+for all waiters; the next request can retry. If a refresh selects a different
+path during import, the loader rechecks the new source rather than marking it
+loaded with the old row count. Eviction skips in-flight loads, and requests
+arriving during a drop wait for it before deciding whether to reload.
 
 ## Transport constraints
 

@@ -5,6 +5,7 @@ import type { CatalogEntry } from '../types';
 export class TableLoader {
   private db: HealthDataDB;
   private catalog: FileCatalog;
+  private inFlight = new Map<string, Promise<void>>();
 
   constructor(db: HealthDataDB, catalog: FileCatalog) {
     this.db = db;
@@ -12,17 +13,29 @@ export class TableLoader {
   }
 
   async ensureTableLoaded(tableName: string): Promise<void> {
-    const entry = this.catalog.getEntry(tableName);
-    if (!entry) {
-      throw new Error(`Table ${tableName} not found in catalog`);
+    const name = tableName.toLowerCase();
+    // Loads and drops both change the same physical table. After either one,
+    // check the current catalog entry again: a refresh can replace it mid-load.
+    while (true) {
+      const pending = this.inFlight.get(name);
+      if (pending) {
+        await pending;
+        continue;
+      }
+      const entry = this.catalog.getEntry(name);
+      if (!entry) throw new Error(`Table ${tableName} not found in catalog`);
+      if (entry.loaded) {
+        entry.lastAccessed = new Date();
+        return;
+      }
+      await this.track(name, this.loadTable(name, entry));
     }
+  }
 
-    if (entry.loaded) {
-      entry.lastAccessed = new Date();
-      return;
-    }
-
-    await this.loadTable(tableName, entry);
+  private track(name: string, operation: Promise<void>): Promise<void> {
+    const pending = operation.finally(() => this.inFlight.delete(name));
+    this.inFlight.set(name, pending);
+    return pending;
   }
 
   private async loadTable(tableName: string, entry: CatalogEntry): Promise<void> {
@@ -42,12 +55,16 @@ export class TableLoader {
         path: entry.path,
         kind: entry.kind ?? 'other'
       });
-      this.catalog.markLoaded(tableName, rowCount);
+      if (this.catalog.getEntry(tableName)?.path === entry.path) {
+        this.catalog.markLoaded(tableName, rowCount);
+      }
     } catch (error) {
       // Clean up on error. There is no staging table, so the partially created
       // final table is the only thing that can be left behind.
       await this.db.run(`DROP TABLE IF EXISTS ${tableName}`);
-      throw new Error(`Failed to load table ${tableName}: ${error}`);
+      if (this.catalog.getEntry(tableName)?.path === entry.path) {
+        throw new Error(`Failed to load table ${tableName}: ${error}`);
+      }
     }
   }
 
@@ -64,6 +81,13 @@ export class TableLoader {
   }
 
   async unloadTable(tableName: string): Promise<void> {
+    const name = tableName.toLowerCase();
+    // An eviction candidate can be stale by the time the memory monitor gets here.
+    if (this.inFlight.has(name) || !this.catalog.getEntry(name)?.loaded) return;
+    await this.track(name, this.dropTable(name));
+  }
+
+  private async dropTable(tableName: string): Promise<void> {
     try {
       await this.db.run(`DROP TABLE IF EXISTS ${tableName}`);
       this.catalog.markUnloaded(tableName);
