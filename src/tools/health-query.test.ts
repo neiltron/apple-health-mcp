@@ -1,5 +1,5 @@
 /* oxlint-disable anti-slop/no-chained-type-assertions, anti-slop/no-unknown-returns, anti-slop/require-safety-comment-for-type-assertion -- Focused partial class doubles exercise fail-closed and ordering paths without constructing unrelated native DuckDB state. */
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import { TableLoader } from '../db/loader';
 import { QueryCache } from '../core/cache';
 import { HealthQueryTool } from './health-query';
 import { escapeSqlLiteral } from '../utils';
+import { writeCsv } from '../test-helpers/csv-fixtures';
 
 let testRoot: string;
 let dataDir: string;
@@ -152,6 +153,109 @@ describe('HealthQueryTool accepted queries', () => {
   }
 });
 
+describe('HealthQueryTool cold table references', () => {
+  const heart = 'HKQuantityTypeIdentifierHeartRate';
+  const hrv = `${heart}VariabilitySDNN`;
+
+  let dir: string;
+  let coldDb: HealthDataDB;
+  let catalog: FileCatalog;
+  let tables: TableLoader;
+  let queries: HealthQueryTool;
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(testRoot, 'siblings-'));
+    writeCsv(dir, `${hrv}.csv`, 'startDate,unit,value', ['2020-01-01 12:00:00 +0000,ms,56']);
+    writeCsv(dir, `${heart}.csv`, 'unit,value', ['count/min,60']);
+    catalog = new FileCatalog(dir, defaultRegistry());
+    await catalog.initialize();
+    coldDb = new HealthDataDB({ dataDir: dir, maxMemoryMB: 512 });
+    await coldDb.initialize();
+    tables = new TableLoader(coldDb, catalog);
+    queries = new HealthQueryTool(coldDb, new QueryCache(1), tables);
+  });
+
+  afterEach(async () => {
+    await coldDb.close();
+  });
+
+  test('targeted metadata filters discover cold tables without loading other names', async () => {
+    const name = hrv.toLowerCase();
+    const cases: Array<[string, number]> = [
+      [`SELECT column_name FROM information_schema.columns WHERE table_name = '${name}'`, 4],
+      [`SELECT table_name FROM duckdb_tables() WHERE table_name = '${name}'`, 1],
+      [`SELECT column_name FROM information_schema.columns c WHERE c.table_name LIKE '${name}'`, 4],
+      [`FROM duckdb_tables() t WHERE t.table_name ILIKE '${hrv}'`, 1],
+      [`SELECT '${heart}' FROM information_schema.tables t WHERE '${name}' = t.table_name`, 1],
+      [`FROM duckdb_columns c WHERE lower(c.table_name) IN ('${name}', 'absent')
+        AND column_name <> '${heart}'`, 4]
+    ];
+    for (const [query, count] of cases) {
+      expect((await queries.execute({ query })).rowCount).toBe(count);
+      expect(catalog.getLoadedTables()).toEqual([name]);
+      await tables.unloadTable(name);
+    }
+    await queries.execute({ query: `SELECT '${heart}' FROM duckdb_tables()` });
+    await queries.execute({ query: `FROM duckdb_tables() WHERE table_name ILIKE '${heart}%'` });
+    await queries.execute({ query: `FROM information_schema.columns WHERE table_name NOT LIKE '${heart}'` });
+    await queries.execute({ query: `FROM duckdb_columns() WHERE column_name ILIKE '${heart}'` });
+    await queries.execute({ query: `FROM information_schema.columns WHERE column_name = '${heart}'` });
+    await queries.execute({ query: `FROM (SELECT 'x' AS table_name) WHERE table_name = '${heart}'` });
+    await queries.execute({
+      query: `FROM duckdb_tables() t, (SELECT 'x' AS table_name) other
+              WHERE other.table_name = '${heart}' OR other.table_name ILIKE '${heart}'`
+    });
+    expect(catalog.getLoadedTables()).toEqual([]);
+  });
+
+  test('a computed CASE does not trigger a load for an unused sibling', async () => {
+    await tables.ensureTableLoaded(hrv);
+    const result = await queries.execute({
+      query: `SELECT value FROM query_table(CASE WHEN 1=1 THEN '${hrv}' ELSE '${heart}' END)`
+    });
+    expect(result.rows).toEqual([[56]]);
+    expect(catalog.getLoadedTables()).toEqual([hrv.toLowerCase()]);
+  });
+
+  for (const sibling of ['malformed', 'removed']) {
+    test(`loads HRV even when the HeartRate CSV is ${sibling}`, async () => {
+      if (sibling === 'removed') rmSync(join(dir, `${heart}.csv`));
+      for (const query of [
+        `SELECT value FROM ${hrv}`,
+        `SELECT '${heart}' AS "${heart}" FROM main."${hrv}" AS ${heart} /* ${heart} */`,
+        `WITH ${heart} AS (SELECT value FROM ${hrv}) SELECT * FROM ${heart}`,
+        `FROM query_table('${hrv}')`,
+        `FROM query_table(${hrv})`,
+        `FROM query_table([${hrv}])`,
+        `FROM query_table(main.${hrv})`,
+        `FROM query_table(trim(' ${hrv} '))`,
+        `FROM query_table(ltrim(' ${hrv}'))`,
+        `FROM query_table(coalesce('${hrv}', '${heart}'))`,
+        `FROM query_table(list_append([], '${hrv}'))`,
+        `FROM query_table(concat('${heart}', 'VariabilitySDNN'))`,
+        `FROM query_table('${hrv}' || '')`,
+        `FROM query_table('${hrv}' || '' || '')`,
+        `FROM query_table('${heart}' || 'VariabilitySDNN')`,
+        `FROM query_table(CASE WHEN TRUE THEN '${hrv}' ELSE '${heart}' END)`,
+        `FROM query_table(CASE WHEN FALSE THEN '${heart}' ELSE '${hrv}' END)`,
+        `FROM query_table(upper('${hrv}'::VARCHAR))`,
+        `FROM query_table(['main."${hrv}"'])`,
+        `FROM pragma_table_info('${hrv}')`,
+        `SHOW ${hrv}`,
+        `SUMMARIZE SELECT value FROM ${hrv}`,
+        `TABLE ${hrv}`
+      ]) {
+        expect((await queries.execute({ query })).rowCount).toBeGreaterThan(0);
+        expect(catalog.getLoadedTables()).toEqual([hrv.toLowerCase()]);
+        await tables.unloadTable(hrv);
+      }
+      await expect(queries.execute({ query: `FROM ${heart}` })).rejects.toThrow(
+        `Failed to load table ${heart.toLowerCase()}`
+      );
+    });
+  }
+});
+
 describe('HealthQueryTool output formats', () => {
   test('formats dates as ISO strings and leaves SQL text unchanged', async () => {
     const result = await tool.execute({
@@ -243,7 +347,7 @@ describe('HealthDataDB query inspection', () => {
 
   for (const [label, query] of restrictedQueries) {
     test(`finds ${label}`, async () => {
-      await expect(db.inspectQuery(query)).resolves.toBe('restricted-function');
+      await expect(db.inspectQuery(query)).resolves.toMatchObject({ status: 'restricted-function' });
     });
   }
 
@@ -254,7 +358,7 @@ describe('HealthDataDB query inspection', () => {
     const ast = escapeSqlLiteral(String(serialized[0].ast));
     const query = `SELECT * FROM json_execute_serialized_sql('${ast}')`;
 
-    await expect(db.inspectQuery(query)).resolves.toBe('restricted-function');
+    await expect(db.inspectQuery(query)).resolves.toMatchObject({ status: 'restricted-function' });
     await expect(tool.execute({ query })).rejects.toThrow(
       'Query uses a restricted operational function'
     );
@@ -266,8 +370,37 @@ describe('HealthDataDB query inspection', () => {
   });
 
   test('distinguishes accepted and statement-shape outcomes', async () => {
-    await expect(db.inspectQuery('SELECT 1')).resolves.toBe('accepted');
-    await expect(db.inspectQuery('SELECT 1; SELECT 2')).resolves.toBe('statement-rejected');
+    await expect(db.inspectQuery('SELECT 1')).resolves.toMatchObject({ status: 'accepted' });
+    await expect(db.inspectQuery('SELECT 1; SELECT 2')).resolves.toMatchObject({ status: 'statement-rejected' });
+  });
+
+  test('collects exact, scoped relations from joins, subqueries and set operations', async () => {
+    const inspection = await db.inspectQuery(`
+      WITH Samples AS (FROM Samples), Daily AS (SELECT value FROM Samples)
+      SELECT value FROM Daily JOIN memory.main."Steps" USING (value)
+      WHERE value > (SELECT MIN(value) FROM Heart)
+      UNION ALL SELECT value FROM query_table(['Steps', 'Sleep'])
+    `);
+    expect(inspection).toEqual({
+      status: 'accepted', tables: new Set(['samples', 'steps', 'heart', 'sleep'])
+    });
+  });
+
+  test('metadata patterns are not exact table references', async () => {
+    const inspection = await db.inspectQuery(`
+      FROM duckdb_tables() WHERE table_name LIKE 'Steps%'
+        OR table_name ILIKE 'Steps_' OR table_name NOT ILIKE 'Other'
+    `);
+    expect(inspection).toEqual({ status: 'accepted', tables: new Set() });
+  });
+
+  test('recursive and nested CTE names stay local; qualified names bypass CTEs', async () => {
+    const inspection = await db.inspectQuery(`
+      WITH RECURSIVE Series(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM Series WHERE n<2),
+        Metric AS (SELECT n FROM Series)
+      SELECT * FROM Metric, main.Metric, (WITH X AS (FROM Metric) FROM X) nested, X
+    `);
+    expect(inspection).toEqual({ status: 'accepted', tables: new Set(['metric', 'x']) });
   });
 
   test('maps parser callback errors to validator infrastructure failure', async () => {
@@ -278,13 +411,13 @@ describe('HealthDataDB query inspection', () => {
       }
     })) as typeof inspectionDb.getConnection;
 
-    await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toBe('validator-failure');
+    await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toMatchObject({ status: 'validator-failure' });
   });
 
   test('maps missing and malformed serialized ASTs to validator infrastructure failure', async () => {
     const malformedAsts = [
       undefined, '{not-json', '{"error":false}',
-      '{"statements":[{}]}', '{"error":"false","statements":[{}]}'
+      '{"statements":[{}]}', '{"error":"false","statements":[{}]}', '{"error":false,"statements":[{}]}'
     ];
 
     for (const ast of malformedAsts) {
@@ -295,7 +428,7 @@ describe('HealthDataDB query inspection', () => {
         }
       })) as typeof inspectionDb.getConnection;
 
-      await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toBe('validator-failure');
+      await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toMatchObject({ status: 'validator-failure' });
     }
   });
 });
@@ -425,7 +558,7 @@ describe('HealthQueryTool rejected queries', () => {
     const originalEnsureTables = loader.ensureTablesForQuery.bind(loader);
     const originalGetOrExecute = cache.getOrExecute.bind(cache);
     const originalExecute = db.execute.bind(db);
-    db.inspectQuery = async () => ('validator-failure');
+    db.inspectQuery = async () => ({ status: 'validator-failure' });
     loader.ensureTablesForQuery = (async () => {
       downstreamCalls.push('load');
     }) as typeof loader.ensureTablesForQuery;
@@ -481,7 +614,7 @@ describe('HealthQueryTool rejected queries', () => {
     const pending = orderingTool.execute({ query: 'SELECT 1 AS validation_order_control' });
     expect(order).toEqual(['inspection-started']);
 
-    resolveInspection('accepted');
+    resolveInspection({ status: 'accepted', tables: new Set() });
     await expect(pending).resolves.toMatchObject({ rowCount: 1 });
     expect(order).toEqual(['inspection-started', 'load', 'cache', 'execute']);
   });

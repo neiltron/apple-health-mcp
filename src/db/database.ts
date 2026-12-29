@@ -2,8 +2,11 @@ import duckdb from 'duckdb';
 import type { Database, Connection } from 'duckdb';
 import type { HealthDataConfig } from '../types';
 import { escapeSqlLiteral } from '../utils';
+import { referencedTables } from './query-tables';
 
-export type QueryInspection = 'accepted' | 'statement-rejected' | 'restricted-function' | 'validator-failure';
+export type QueryInspection =
+  | { status: 'accepted'; tables: ReadonlySet<string> }
+  | { status: 'statement-rejected' | 'restricted-function' | 'validator-failure' };
 
 const RESTRICTED_QUERY_FUNCTIONS = new Set([
   'enable_logging',
@@ -20,21 +23,23 @@ const RESTRICTED_QUERY_FUNCTIONS = new Set([
 // If JSON parsing fails, the query is rejected.
 function inspectSerializedQuery(serialized: any): QueryInspection {
   let restricted = false;
-  let ast: any;
   try {
-    ast = JSON.parse(String(serialized), (key, value) => {
+    const ast = JSON.parse(String(serialized), (key, value) => {
       if (key === 'function_name' && RESTRICTED_QUERY_FUNCTIONS.has(String(value).toLowerCase())) {
         restricted = true;
       }
       return value;
     });
+    if (ast?.error === true) return { status: 'statement-rejected' };
+    if (ast?.error !== false || !Array.isArray(ast?.statements)) return { status: 'validator-failure' };
+    if (ast.statements.length !== 1) return { status: 'statement-rejected' };
+    if (restricted) return { status: 'restricted-function' };
+    const root = ast.statements[0]?.node;
+    if (!root?.type) return { status: 'validator-failure' };
+    return { status: 'accepted', tables: referencedTables(root) };
   } catch {
-    return 'validator-failure';
+    return { status: 'validator-failure' };
   }
-  if (ast?.error === true) return 'statement-rejected';
-  if (ast?.error !== false || !Array.isArray(ast?.statements)) return 'validator-failure';
-  if (ast.statements.length !== 1) return 'statement-rejected';
-  return restricted ? 'restricted-function' : 'accepted';
 }
 
 export class HealthDataDB {
@@ -114,7 +119,7 @@ export class HealthDataDB {
     const conn = await this.getConnection(sessionId);
     return new Promise((resolve) => {
       conn.all('SELECT json_serialize_sql(?::VARCHAR) AS ast', query, (err, result) => {
-        resolve(err ? 'validator-failure' : inspectSerializedQuery(result?.[0]?.ast));
+        resolve(err ? { status: 'validator-failure' } : inspectSerializedQuery(result?.[0]?.ast));
       });
     });
   }

@@ -50,12 +50,36 @@ Kinds assigned at detection are the only source of table classification —
 `health_report` and `health_schema` select workout tables by kind, never by
 name pattern.
 
-`src/db/loader.ts` finds catalog table names mentioned in a SQL query and
-materializes those tables before execution (`ensureTablesForQuery`).
+After the query checks pass, `src/db/query-tables.ts` walks the same DuckDB
+syntax tree for base tables, accounting for CTE scope and qualified names.
+`src/db/loader.ts` matches these names case-insensitively against the catalog
+and loads only exact matches (`ensureTablesForQuery`). A query for
+`HKQuantityTypeIdentifierHeartRateVariabilitySDNN` does not load
+`HKQuantityTypeIdentifierHeartRate`, even if the shorter name also appears in
+a comment, alias, or ordinary string literal.
 
-The name detection is intentionally simple substring matching, not a SQL
-parser. A query can only trigger loading for a table already known to the
-catalog.
+For `query_table` and functions such as `pragma_table_info`, prefer literal
+names or bare identifiers. `query_table` also accepts lists, including
+`list_append`. The loader looks through casts, `lower` and `upper` for
+case-insensitive matching. It recognizes literal strings joined by `||` or
+`concat`, single-argument `trim`/`ltrim`/`rtrim` on a literal, and `coalesce`
+with a string literal first. It matches complete names, not fragments or
+fallbacks that might name an unrelated table.
+
+Only literal `TRUE` or `FALSE` selects a `CASE` arm during discovery. The
+loader does not run SQL to resolve names or load every possible branch.
+Computed predicates such as `WHEN 1=1` and more complex expressions may
+require the table to be loaded already.
+
+A targeted lookup such as `SELECT column_name FROM information_schema.columns
+WHERE table_name = 'hkquantitytypeidentifierstepcount'` loads that table first.
+This applies to literal `=`, `IN (...)`, and exact `LIKE`/`ILIKE` filters
+(no `%` or `_` wildcards) on `table_name` in the same `SELECT`'s `WHERE`
+clause as `information_schema.columns`, `information_schema.tables`,
+`duckdb_columns` or `duckdb_tables` (including the DuckDB function forms).
+Discovery does not follow an outer filter through a CTE or subquery, inspect
+`JOIN ... ON` for metadata filters, or expand wildcard searches. These queries
+may see only already-loaded tables. Use `health_schema` to discover exports.
 
 ### Normalization
 
@@ -139,9 +163,12 @@ projection matches the quantity, category, or workout shape it was given. Stagin
 VARCHAR rows in a separate table beforehand would hold two copies resident and
 roughly double peak memory for a large export.
 
-A failed load drops the partially created table and raises. The failure
-propagates to the calling tool rather than leaving an empty table that looks
-like an export with no data.
+Concurrent requests for the same canonical table share one import, including
+failure cleanup. A failed load drops the partially created table and raises
+for all waiters; the next request can retry. If a refresh selects a different
+path during import, the loader rechecks the new source rather than marking it
+loaded with the old row count. Eviction skips in-flight loads, and requests
+arriving during a drop wait for it before deciding whether to reload.
 
 ## Transport constraints
 
@@ -159,6 +186,5 @@ MCP client and are subject to that client's data handling.
 - The database is in memory and is rebuilt per process; incremental or
   persistent import is planned future work.
 - Query inspection accepts one DuckDB SELECT-family analytical statement and
-  blocks five selected operational functions; lazy-load table detection is
-  still string-based.
+  blocks the selected operational functions listed above.
 - The server runs locally over `stdio`—no HTTP transport or hosted service.
