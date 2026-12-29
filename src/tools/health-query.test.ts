@@ -184,6 +184,8 @@ describe('HealthQueryTool cold table references', () => {
     const cases: Array<[string, number]> = [
       [`SELECT column_name FROM information_schema.columns WHERE table_name = '${name}'`, 4],
       [`SELECT table_name FROM duckdb_tables() WHERE table_name = '${name}'`, 1],
+      [`SELECT column_name FROM information_schema.columns c WHERE c.table_name LIKE '${name}'`, 4],
+      [`FROM duckdb_tables() t WHERE t.table_name ILIKE '${hrv}'`, 1],
       [`SELECT '${heart}' FROM information_schema.tables t WHERE '${name}' = t.table_name`, 1],
       [`FROM duckdb_columns c WHERE lower(c.table_name) IN ('${name}', 'absent')
         AND column_name <> '${heart}'`, 4]
@@ -194,12 +196,25 @@ describe('HealthQueryTool cold table references', () => {
       await tables.unloadTable(name);
     }
     await queries.execute({ query: `SELECT '${heart}' FROM duckdb_tables()` });
+    await queries.execute({ query: `FROM duckdb_tables() WHERE table_name ILIKE '${heart}%'` });
+    await queries.execute({ query: `FROM information_schema.columns WHERE table_name NOT LIKE '${heart}'` });
+    await queries.execute({ query: `FROM duckdb_columns() WHERE column_name ILIKE '${heart}'` });
     await queries.execute({ query: `FROM information_schema.columns WHERE column_name = '${heart}'` });
     await queries.execute({ query: `FROM (SELECT 'x' AS table_name) WHERE table_name = '${heart}'` });
     await queries.execute({
-      query: `FROM duckdb_tables() t, (SELECT 'x' AS table_name) other WHERE other.table_name = '${heart}'`
+      query: `FROM duckdb_tables() t, (SELECT 'x' AS table_name) other
+              WHERE other.table_name = '${heart}' OR other.table_name ILIKE '${heart}'`
     });
     expect(catalog.getLoadedTables()).toEqual([]);
+  });
+
+  test('a computed CASE does not trigger a load for an unused sibling', async () => {
+    await tables.ensureTableLoaded(hrv);
+    const result = await queries.execute({
+      query: `SELECT value FROM query_table(CASE WHEN 1=1 THEN '${hrv}' ELSE '${heart}' END)`
+    });
+    expect(result.rows).toEqual([[56]]);
+    expect(catalog.getLoadedTables()).toEqual([hrv.toLowerCase()]);
   });
 
   for (const sibling of ['malformed', 'removed']) {
@@ -214,7 +229,12 @@ describe('HealthQueryTool cold table references', () => {
         `FROM query_table([${hrv}])`,
         `FROM query_table(main.${hrv})`,
         `FROM query_table(trim(' ${hrv} '))`,
+        `FROM query_table(ltrim(' ${hrv}'))`,
+        `FROM query_table(coalesce('${hrv}', '${heart}'))`,
+        `FROM query_table(list_append([], '${hrv}'))`,
+        `FROM query_table(concat('${heart}', 'VariabilitySDNN'))`,
         `FROM query_table('${hrv}' || '')`,
+        `FROM query_table('${hrv}' || '' || '')`,
         `FROM query_table('${heart}' || 'VariabilitySDNN')`,
         `FROM query_table(CASE WHEN TRUE THEN '${hrv}' ELSE '${heart}' END)`,
         `FROM query_table(CASE WHEN FALSE THEN '${heart}' ELSE '${hrv}' END)`,
@@ -364,6 +384,14 @@ describe('HealthDataDB query inspection', () => {
     expect(inspection).toEqual({
       status: 'accepted', tables: new Set(['samples', 'steps', 'heart', 'sleep'])
     });
+  });
+
+  test('metadata patterns are not exact table references', async () => {
+    const inspection = await db.inspectQuery(`
+      FROM duckdb_tables() WHERE table_name LIKE 'Steps%'
+        OR table_name ILIKE 'Steps_' OR table_name NOT ILIKE 'Other'
+    `);
+    expect(inspection).toEqual({ status: 'accepted', tables: new Set() });
   });
 
   test('recursive and nested CTE names stay local; qualified names bypass CTEs', async () => {

@@ -58,21 +58,28 @@ and loads only exact matches (`ensureTablesForQuery`). A query for
 `HKQuantityTypeIdentifierHeartRate`, even if the shorter name also appears in
 a comment, alias, or ordinary string literal.
 
-For `query_table` and functions such as `pragma_table_info`, use literal
-names or bare identifiers. `query_table` also accepts lists of names. The
-loader looks through casts, `lower` and `upper` for case-insensitive matching.
-It recognizes `trim` of a string literal, two literals joined by `||`, and
-`CASE` arms selected by literal `TRUE` or `FALSE`. It does not run SQL to
-resolve names or guess at other predicates. More complex computed names may
+For `query_table` and functions such as `pragma_table_info`, prefer literal
+names or bare identifiers. `query_table` also accepts lists, including
+`list_append`. The loader looks through casts, `lower` and `upper` for
+case-insensitive matching. It recognizes literal strings joined by `||` or
+`concat`, single-argument `trim`/`ltrim`/`rtrim` on a literal, and `coalesce`
+with a string literal first. It matches complete names, not fragments or
+fallbacks that might name an unrelated table.
+
+Only literal `TRUE` or `FALSE` selects a `CASE` arm during discovery. The
+loader does not run SQL to resolve names or load every possible branch.
+Computed predicates such as `WHEN 1=1` and more complex expressions may
 require the table to be loaded already.
 
 A targeted lookup such as `SELECT column_name FROM information_schema.columns
 WHERE table_name = 'hkquantitytypeidentifierstepcount'` loads that table first.
-This applies to literal `=` and `IN (...)` filters on `table_name` in the
-same `SELECT`'s `WHERE` clause as `information_schema.columns`,
-`information_schema.tables`, `duckdb_columns` or `duckdb_tables` (including
-the DuckDB function forms). Broad metadata scans and pattern searches do not
-load the whole catalog; use `health_schema` to discover available exports.
+This applies to literal `=`, `IN (...)`, and exact `LIKE`/`ILIKE` filters
+(no `%` or `_` wildcards) on `table_name` in the same `SELECT`'s `WHERE`
+clause as `information_schema.columns`, `information_schema.tables`,
+`duckdb_columns` or `duckdb_tables` (including the DuckDB function forms).
+Discovery does not follow an outer filter through a CTE or subquery, inspect
+`JOIN ... ON` for metadata filters, or expand wildcard searches. These queries
+may see only already-loaded tables. Use `health_schema` to discover exports.
 
 ### Normalization
 

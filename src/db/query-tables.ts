@@ -21,21 +21,30 @@ function literalString(node: any): string | undefined {
   return undefined;
 }
 
+// Only use complete names. Collecting every string under a table function
+// would also pick up concat prefixes, fallbacks, and inactive CASE arms.
+function staticName(node: any): string | undefined {
+  const fn = node?.function_name?.toLowerCase();
+  if (fn === '||' || fn === 'concat') {
+    const parts = node.children.map(staticName);
+    return parts.includes(undefined) ? undefined : parts.join('');
+  }
+  if (node?.type === 'OPERATOR_COALESCE') return literalString(node.children[0]);
+  if (node?.children?.length === 1) {
+    const value = literalString(node.children[0]);
+    if (fn === 'trim') return value?.trim();
+    if (fn === 'ltrim') return value?.trimStart();
+    if (fn === 'rtrim') return value?.trimEnd();
+  }
+  return literalString(node);
+}
+
 function relationNames(argument: any): string[] {
   const node = unwrapName(argument);
   // DuckDB also accepts bare identifiers in relation-name arguments.
   if (node?.class === 'COLUMN_REF') return [node.column_names.join('.')];
   const fn = node?.function_name?.toLowerCase();
-  if (fn === 'list_value') return node.children.flatMap(relationNames);
-  if (fn === 'trim' && node.children.length === 1) {
-    const name = literalString(node.children[0]);
-    return name === undefined ? [] : [name.trim()];
-  }
-  if (fn === '||') {
-    // Match the complete name, never a prefix that happens to be a table.
-    const parts = node.children.map(literalString);
-    return parts.includes(undefined) ? [] : [parts.join('')];
-  }
+  if (fn === 'list_value' || fn === 'list_append') return node.children.flatMap(relationNames);
   if (node?.class === 'CASE') {
     // DuckDB serializes TRUE/FALSE as 't'/'f' cast to BOOLEAN. Don't guess
     // at other predicates or load a broken table from an inactive branch.
@@ -48,7 +57,7 @@ function relationNames(argument: any): string[] {
     }
     return relationNames(node.else_expr);
   }
-  const name = literalString(node);
+  const name = staticName(node);
   return name === undefined ? [] : [name];
 }
 
@@ -70,6 +79,8 @@ function metadataAliases(from: any, scope: ReadonlySet<string>): string[] {
 
 function metadataNames(filter: any, aliases: string[]): string[] {
   function isTableName(expr: any): boolean {
+    // In a join, a qualified table_name must belong to a metadata source,
+    // not a same-named column from a different relation.
     const parts = unwrapName(expr)?.column_names;
     return parts?.at(-1)?.toLowerCase() === 'table_name' &&
       (parts.length === 1 || aliases.includes(parts.at(-2).toLowerCase()));
@@ -77,6 +88,13 @@ function metadataNames(filter: any, aliases: string[]): string[] {
 
   if (filter.class === 'CONJUNCTION') {
     return filter.children.flatMap((child: any) => metadataNames(child, aliases));
+  }
+  // DuckDB serializes LIKE and ILIKE as ~~ and ~~*. A literal pattern
+  // without SQL wildcards denotes one name; never expand a wildcard scan.
+  if (filter.function_name === '~~' || filter.function_name === '~~*') {
+    const [column, pattern] = filter.children;
+    const name = literalString(unwrapName(pattern));
+    return isTableName(column) && name && !/[%_]/.test(name) ? [name.toLowerCase()] : [];
   }
   let values: any[] = [];
   if (filter.type === 'COMPARE_EQUAL') {
