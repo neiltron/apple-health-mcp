@@ -50,12 +50,18 @@ Kinds assigned at detection are the only source of table classification —
 `health_report` and `health_schema` select workout tables by kind, never by
 name pattern.
 
-`src/db/loader.ts` finds catalog table names mentioned in a SQL query and
-materializes those tables before execution (`ensureTablesForQuery`).
+After the query checks pass, `src/db/query-tables.ts` walks the same DuckDB
+syntax tree for base tables, accounting for CTE scope and qualified names.
+`src/db/loader.ts` matches these names case-insensitively against the catalog
+and loads only exact matches (`ensureTablesForQuery`). A query for
+`HKQuantityTypeIdentifierHeartRateVariabilitySDNN` does not load
+`HKQuantityTypeIdentifierHeartRate`, even if the shorter name also appears in
+a comment, alias, or ordinary string literal.
 
-The name detection is intentionally simple substring matching, not a SQL
-parser. A query can only trigger loading for a table already known to the
-catalog.
+For `query_table`, use literal table names or lists of names. The loader also
+recognizes literal names in table metadata functions such as
+`pragma_table_info`. It does not evaluate SQL expressions to discover names;
+computed names may require the table to be loaded already.
 
 ### Normalization
 
@@ -162,6 +168,5 @@ MCP client and are subject to that client's data handling.
 - The database is in memory and is rebuilt per process; incremental or
   persistent import is planned future work.
 - Query inspection accepts one DuckDB SELECT-family analytical statement and
-  blocks five selected operational functions; lazy-load table detection is
-  still string-based.
+  blocks the selected operational functions listed above.
 - The server runs locally over `stdio`—no HTTP transport or hosted service.

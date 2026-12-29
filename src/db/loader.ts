@@ -96,17 +96,10 @@ export class TableLoader {
     }
   }
 
-  // Queries run against lazily loaded tables, so every table a query touches
-  // must be materialized before execution.
-  async ensureTablesForQuery(query: string): Promise<void> {
-    const requiredTables = this.extractTableNames(query);
-    await Promise.all(
-      requiredTables.map(table => this.ensureTableLoaded(table))
-    );
-  }
-
-  extractTableNames(query: string): string[] {
-    const queryLower = query.toLowerCase();
-    return this.catalog.getAllTables().filter(table => queryLower.includes(table));
+  // Only catalog names, never identifiers supplied directly by a query,
+  // reach the importer and the loader's lifecycle SQL.
+  async ensureTablesForQuery(references: ReadonlySet<string>): Promise<void> {
+    const requiredTables = this.catalog.getAllTables().filter(table => references.has(table));
+    await Promise.all(requiredTables.map(table => this.ensureTableLoaded(table)));
   }
 }

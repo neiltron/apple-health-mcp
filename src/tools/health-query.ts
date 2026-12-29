@@ -17,7 +17,6 @@ function escapeCsvField(value: any): string {
 }
 
 const REJECTION_MESSAGES = {
-  accepted: undefined,
   'statement-rejected': 'Only one DuckDB SELECT-family statement is allowed',
   'restricted-function': 'Query uses a restricted operational function',
   'validator-failure': 'Query validation is unavailable'
@@ -37,10 +36,8 @@ export class HealthQueryTool {
   async execute(args: HealthQueryArgs): Promise<any> {
     const { query, format = 'json' } = args;
 
-    // Validate query
-    await this.validateQuery(query);
-
-    await this.loader.ensureTablesForQuery(query);
+    const tables = await this.validateQuery(query);
+    await this.loader.ensureTablesForQuery(tables);
 
     // Execute with caching
     const result = await this.cache.getOrExecute(
@@ -66,9 +63,10 @@ export class HealthQueryTool {
   // Complete parser-backed statement inspection before lazy loading, cache
   // lookup, or execution. Statement shape, restricted-function policy, and a
   // validator malfunction are distinct fail-closed outcomes.
-  private async validateQuery(query: string): Promise<void> {
-    const message = REJECTION_MESSAGES[await this.db.inspectQuery(query)];
-    if (message) throw new Error(message);
+  private async validateQuery(query: string): Promise<ReadonlySet<string>> {
+    const inspection = await this.db.inspectQuery(query);
+    if (inspection.status !== 'accepted') throw new Error(REJECTION_MESSAGES[inspection.status]);
+    return inspection.tables;
   }
   
   private formatResult(result: QueryResult, format: OutputFormat): any {

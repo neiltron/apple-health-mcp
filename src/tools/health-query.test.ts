@@ -10,6 +10,7 @@ import { TableLoader } from '../db/loader';
 import { QueryCache } from '../core/cache';
 import { HealthQueryTool } from './health-query';
 import { escapeSqlLiteral } from '../utils';
+import { writeCsv } from '../test-helpers/csv-fixtures';
 
 let testRoot: string;
 let dataDir: string;
@@ -152,6 +153,49 @@ describe('HealthQueryTool accepted queries', () => {
   }
 });
 
+describe('HealthQueryTool cold table references', () => {
+  const heart = 'HKQuantityTypeIdentifierHeartRate';
+  const hrv = `${heart}VariabilitySDNN`;
+
+  for (const sibling of ['malformed', 'removed']) {
+    test(`loads HRV even when the HeartRate CSV is ${sibling}`, async () => {
+      const dir = mkdtempSync(join(testRoot, 'siblings-'));
+      writeCsv(dir, `${hrv}.csv`, 'startDate,unit,value', ['2020-01-01 12:00:00 +0000,ms,56']);
+      writeCsv(dir, `${heart}.csv`, 'unit,value', ['count/min,60']);
+      const catalog = new FileCatalog(dir, defaultRegistry());
+      await catalog.initialize();
+      if (sibling === 'removed') rmSync(join(dir, `${heart}.csv`));
+      const coldDb = new HealthDataDB({ dataDir: dir, maxMemoryMB: 512 });
+      try {
+        await coldDb.initialize();
+        const tables = new TableLoader(coldDb, catalog);
+        const queries = new HealthQueryTool(coldDb, new QueryCache(1), tables);
+        for (const query of [
+          `SELECT value FROM ${hrv}`,
+          `SELECT '${heart}' AS "${heart}" FROM main."${hrv}" AS ${heart} /* ${heart} */`,
+          `WITH ${heart} AS (SELECT value FROM ${hrv}) SELECT * FROM ${heart}`,
+          `FROM query_table('${hrv}')`,
+          `FROM query_table(upper('${hrv}'::VARCHAR))`,
+          `FROM query_table(['main."${hrv}"'])`,
+          `FROM pragma_table_info('${hrv}')`,
+          `SHOW ${hrv}`,
+          `SUMMARIZE SELECT value FROM ${hrv}`,
+          `TABLE ${hrv}`
+        ]) {
+          expect((await queries.execute({ query })).rowCount).toBeGreaterThan(0);
+          expect(catalog.getLoadedTables()).toEqual([hrv.toLowerCase()]);
+          await tables.unloadTable(hrv);
+        }
+        await expect(queries.execute({ query: `FROM ${heart}` })).rejects.toThrow(
+          `Failed to load table ${heart.toLowerCase()}`
+        );
+      } finally {
+        await coldDb.close();
+      }
+    });
+  }
+});
+
 describe('HealthQueryTool output formats', () => {
   test('formats dates as ISO strings and leaves SQL text unchanged', async () => {
     const result = await tool.execute({
@@ -243,7 +287,7 @@ describe('HealthDataDB query inspection', () => {
 
   for (const [label, query] of restrictedQueries) {
     test(`finds ${label}`, async () => {
-      await expect(db.inspectQuery(query)).resolves.toBe('restricted-function');
+      await expect(db.inspectQuery(query)).resolves.toMatchObject({ status: 'restricted-function' });
     });
   }
 
@@ -254,7 +298,7 @@ describe('HealthDataDB query inspection', () => {
     const ast = escapeSqlLiteral(String(serialized[0].ast));
     const query = `SELECT * FROM json_execute_serialized_sql('${ast}')`;
 
-    await expect(db.inspectQuery(query)).resolves.toBe('restricted-function');
+    await expect(db.inspectQuery(query)).resolves.toMatchObject({ status: 'restricted-function' });
     await expect(tool.execute({ query })).rejects.toThrow(
       'Query uses a restricted operational function'
     );
@@ -266,8 +310,29 @@ describe('HealthDataDB query inspection', () => {
   });
 
   test('distinguishes accepted and statement-shape outcomes', async () => {
-    await expect(db.inspectQuery('SELECT 1')).resolves.toBe('accepted');
-    await expect(db.inspectQuery('SELECT 1; SELECT 2')).resolves.toBe('statement-rejected');
+    await expect(db.inspectQuery('SELECT 1')).resolves.toMatchObject({ status: 'accepted' });
+    await expect(db.inspectQuery('SELECT 1; SELECT 2')).resolves.toMatchObject({ status: 'statement-rejected' });
+  });
+
+  test('collects exact, scoped relations from joins, subqueries and set operations', async () => {
+    const inspection = await db.inspectQuery(`
+      WITH Samples AS (FROM Samples), Daily AS (SELECT value FROM Samples)
+      SELECT value FROM Daily JOIN memory.main."Steps" USING (value)
+      WHERE value > (SELECT MIN(value) FROM Heart)
+      UNION ALL SELECT value FROM query_table(['Steps', 'Sleep'])
+    `);
+    expect(inspection).toEqual({
+      status: 'accepted', tables: new Set(['samples', 'steps', 'heart', 'sleep'])
+    });
+  });
+
+  test('recursive and nested CTE names stay local; qualified names bypass CTEs', async () => {
+    const inspection = await db.inspectQuery(`
+      WITH RECURSIVE Series(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM Series WHERE n<2),
+        Metric AS (SELECT n FROM Series)
+      SELECT * FROM Metric, main.Metric, (WITH X AS (FROM Metric) FROM X) nested, X
+    `);
+    expect(inspection).toEqual({ status: 'accepted', tables: new Set(['metric', 'x']) });
   });
 
   test('maps parser callback errors to validator infrastructure failure', async () => {
@@ -278,13 +343,13 @@ describe('HealthDataDB query inspection', () => {
       }
     })) as typeof inspectionDb.getConnection;
 
-    await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toBe('validator-failure');
+    await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toMatchObject({ status: 'validator-failure' });
   });
 
   test('maps missing and malformed serialized ASTs to validator infrastructure failure', async () => {
     const malformedAsts = [
       undefined, '{not-json', '{"error":false}',
-      '{"statements":[{}]}', '{"error":"false","statements":[{}]}'
+      '{"statements":[{}]}', '{"error":"false","statements":[{}]}', '{"error":false,"statements":[{}]}'
     ];
 
     for (const ast of malformedAsts) {
@@ -295,7 +360,7 @@ describe('HealthDataDB query inspection', () => {
         }
       })) as typeof inspectionDb.getConnection;
 
-      await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toBe('validator-failure');
+      await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toMatchObject({ status: 'validator-failure' });
     }
   });
 });
@@ -425,7 +490,7 @@ describe('HealthQueryTool rejected queries', () => {
     const originalEnsureTables = loader.ensureTablesForQuery.bind(loader);
     const originalGetOrExecute = cache.getOrExecute.bind(cache);
     const originalExecute = db.execute.bind(db);
-    db.inspectQuery = async () => ('validator-failure');
+    db.inspectQuery = async () => ({ status: 'validator-failure' });
     loader.ensureTablesForQuery = (async () => {
       downstreamCalls.push('load');
     }) as typeof loader.ensureTablesForQuery;
@@ -481,7 +546,7 @@ describe('HealthQueryTool rejected queries', () => {
     const pending = orderingTool.execute({ query: 'SELECT 1 AS validation_order_control' });
     expect(order).toEqual(['inspection-started']);
 
-    resolveInspection('accepted');
+    resolveInspection({ status: 'accepted', tables: new Set() });
     await expect(pending).resolves.toMatchObject({ rowCount: 1 });
     expect(order).toEqual(['inspection-started', 'load', 'cache', 'execute']);
   });
