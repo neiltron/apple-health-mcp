@@ -5,7 +5,7 @@ import { MultipleFormatsError } from '../importers/registry';
 
 // Recorded when a scan finds more than one export format in the data
 // directory. Retained across unrelated scan failures so tools keep reporting
-// the actionable conflict until a single-format scan succeeds.
+// the actionable conflict until a non-conflicting scan succeeds.
 export interface ScanConflict {
   formats: string[];
   message: string;
@@ -15,17 +15,21 @@ interface CatalogTableInfo {
   [tableName: string]: CatalogEntry;
 }
 
+interface ProjectedTableInfo {
+  name: string;
+  loaded: boolean;
+  rowCount: number | null;
+}
+
 interface TablesResource {
   totalTables: number;
-  tables: Array<{ name: string; loaded: boolean; rowCount: number | null }>;
+  tables: ProjectedTableInfo[];
 }
 
 // Serialization for the health://tables resource. Catalog entries also hold
 // local file paths and importer references, which stay out of protocol
 // responses; only these fields ever leave the process.
-export function projectTableInfo(
-  info: CatalogTableInfo
-): Array<{ name: string; loaded: boolean; rowCount: number | null }> {
+export function projectTableInfo(info: CatalogTableInfo): ProjectedTableInfo[] {
   return Object.entries(info)
     .map(([name, entry]) => ({
       name,
@@ -87,7 +91,7 @@ export class FileCatalog {
         throw error;
       }
       // Keep any recorded format conflict intact on unrelated scan failures;
-      // only a subsequent single-format scan clears it.
+      // only a subsequent non-conflicting scan clears it.
       throw new Error(`Failed to catalog health data files: ${error}`);
     }
 

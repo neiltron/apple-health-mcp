@@ -6,7 +6,7 @@ import { FileCatalog, projectTableInfo, readTablesResource } from './catalog';
 import { defaultRegistry } from '../importers';
 import { ImporterRegistry, MultipleFormatsError } from '../importers/registry';
 import { SimpleCsvImporter } from '../importers/simple-csv/importer';
-import type { FormatImporter } from '../importers/types';
+import { makeToggleableImporter } from '../test-helpers/fake-importer';
 import {
   writeCsv,
   formatTimestamp,
@@ -184,29 +184,8 @@ describe('FileCatalog entry metadata', () => {
   });
 });
 
-type FakeImporterMode = 'quiet' | 'claim' | 'throw';
-
-function makeToggleableImporter(initialMode: FakeImporterMode) {
-  let mode: FakeImporterMode = initialMode;
-  const importer: FormatImporter = {
-    id: 'fake-json',
-    displayName: 'Fake JSON Export',
-    detect: async () => {
-      if (mode === 'throw') throw new Error('disk on fire');
-      return { claimed: mode === 'claim', tables: [] };
-    },
-    load: async () => 0
-  };
-  return {
-    importer,
-    setMode: (next: FakeImporterMode) => {
-      mode = next;
-    }
-  };
-}
-
 describe('FileCatalog multi-format conflict', () => {
-  test('startup conflict persists across unrelated scan errors, keeps health://tables unchanged, and clears on a single-format scan', async () => {
+  test('startup conflict persists across unrelated scan errors, keeps health://tables unchanged, and clears when a resource read rescans a single format', async () => {
     const mixedDir = mkdtempSync(join(tmpdir(), 'health-catalog-startup-conflict-'));
     try {
       writeCsv(mixedDir, 'HKQuantityTypeIdentifierHeartRate.csv', QUANTITY_HEADER, [quantityRow()]);
@@ -239,13 +218,12 @@ describe('FileCatalog multi-format conflict', () => {
       expect(tablesDuringError).toEqual({ totalTables: 0, tables: [] });
       expect(mixedCatalog.getScanConflict()).toEqual(conflict);
 
-      // A subsequent single-format scan clears the conflict and populates the catalog.
+      // Let readTablesResource itself drive recovery (no explicit refresh first):
+      // it rescans, clears the conflict, populates the catalog, and keeps its shape.
       fake.setMode('quiet');
-      await mixedCatalog.refresh();
+      const tablesAfterRecovery = await readTablesResource(mixedCatalog);
       expect(mixedCatalog.getScanConflict()).toBeNull();
       expect(mixedCatalog.getAllTables()).toEqual(['hkquantitytypeidentifierheartrate']);
-
-      const tablesAfterRecovery = await readTablesResource(mixedCatalog);
       expect(Object.keys(tablesAfterRecovery).sort()).toEqual(['tables', 'totalTables']);
       expect(tablesAfterRecovery).toEqual({
         totalTables: 1,
@@ -313,6 +291,40 @@ describe('FileCatalog multi-format conflict', () => {
       ]);
       expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.loaded).toBe(true);
       expect(mixedCatalog.getEntry('hkquantitytypeidentifierheartrate')?.rowCount).toBe(3);
+    } finally {
+      rmSync(mixedDir, { recursive: true, force: true });
+    }
+  });
+
+  test('a clean scan with a single zero-table format or an empty directory clears a recorded conflict', async () => {
+    const mixedDir = mkdtempSync(join(tmpdir(), 'health-catalog-clear-conflict-'));
+    try {
+      const csvFile = 'HKQuantityTypeIdentifierHeartRate.csv';
+      writeCsv(mixedDir, csvFile, QUANTITY_HEADER, [quantityRow()]);
+
+      const fake = makeToggleableImporter('claim');
+      const registry = new ImporterRegistry([new SimpleCsvImporter(), fake.importer]);
+      const mixedCatalog = new FileCatalog(mixedDir, registry);
+
+      await expect(mixedCatalog.initialize()).rejects.toThrow(MultipleFormatsError);
+      expect(mixedCatalog.getScanConflict()).not.toBeNull();
+
+      // Remove the CSV so only the claiming zero-table format remains: a single
+      // recognized format with zero tables is a clean scan and clears the conflict.
+      rmSync(join(mixedDir, csvFile));
+      await mixedCatalog.refresh();
+      expect(mixedCatalog.getScanConflict()).toBeNull();
+
+      // Re-introduce the conflict, then clear all exports so zero formats claim
+      // the directory: an empty directory no longer has a format conflict.
+      writeCsv(mixedDir, csvFile, QUANTITY_HEADER, [quantityRow()]);
+      await expect(mixedCatalog.refresh()).rejects.toThrow(MultipleFormatsError);
+      expect(mixedCatalog.getScanConflict()).not.toBeNull();
+
+      rmSync(join(mixedDir, csvFile));
+      fake.setMode('quiet');
+      await mixedCatalog.refresh();
+      expect(mixedCatalog.getScanConflict()).toBeNull();
     } finally {
       rmSync(mixedDir, { recursive: true, force: true });
     }

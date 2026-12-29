@@ -10,7 +10,7 @@ import { HealthSchemaTool } from './health-schema';
 import { writeCsv, formatTimestamp, daysAgo } from '../test-helpers/csv-fixtures';
 import { ImporterRegistry } from '../importers/registry';
 import { SimpleCsvImporter } from '../importers/simple-csv/importer';
-import type { FormatImporter } from '../importers/types';
+import { makeToggleableImporter } from '../test-helpers/fake-importer';
 
 const RECENT_HEART_RATE_ROWS = 120;
 const OLD_HEART_RATE_ROWS = 5;
@@ -307,27 +307,6 @@ describe('HealthSchemaTool workout classification', () => {
     rmSync(kindDir, { recursive: true, force: true });
   });
 });
-
-type FakeImporterMode = 'quiet' | 'claim' | 'throw';
-
-function makeToggleableImporter(initialMode: FakeImporterMode) {
-  let mode: FakeImporterMode = initialMode;
-  const importer: FormatImporter = {
-    id: 'fake-json',
-    displayName: 'Fake JSON Export',
-    detect: async () => {
-      if (mode === 'throw') throw new Error('disk on fire');
-      return { claimed: mode === 'claim', tables: [] };
-    },
-    load: async () => 0
-  };
-  return {
-    importer,
-    setMode: (next: FakeImporterMode) => {
-      mode = next;
-    }
-  };
-}
 
 describe('HealthSchemaTool with a mixed-format directory', () => {
   test('reports a startup conflict with error and suggestion across unrelated scan errors until a single-format scan succeeds', async () => {
