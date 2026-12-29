@@ -3,6 +3,7 @@ import type { CachedResult, QueryResult } from '../types';
 
 export class QueryCache {
   private cache: Map<string, CachedResult> = new Map();
+  private generation?: number;
   private maxSize: number;
   private defaultTTL: number = 5 * 60 * 1000; // 5 minutes
   
@@ -90,13 +91,22 @@ export class QueryCache {
   async getOrExecute(
     query: string, 
     executor: () => Promise<QueryResult>,
+    source: { readonly generation: number | null },
     params?: any
   ): Promise<QueryResult> {
+    const generation = source.generation;
+    if (generation === null) return executor();
+    if (this.generation !== generation) {
+      this.clear();
+      this.generation = generation;
+    }
+
     const cached = this.get(query, params);
     if (cached) return cached;
     
     const result = await executor();
-    this.set(query, result, params);
+    // A late result belongs to its caller, not to a newer cache generation.
+    if (source.generation === generation) this.set(query, result, params);
     return result;
   }
 }

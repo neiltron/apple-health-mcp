@@ -599,15 +599,16 @@ describe('HealthQueryTool rejected queries', () => {
       }
     } as unknown as HealthDataDB;
     const orderingLoader = {
+      generation: 0,
       ensureTablesForQuery: async () => {
         order.push('load');
       }
     } as unknown as TableLoader;
     const orderingCache = new QueryCache(1);
     const originalGetOrExecute = orderingCache.getOrExecute.bind(orderingCache);
-    orderingCache.getOrExecute = (async (query, executor, params) => {
+    orderingCache.getOrExecute = (async (query, executor, source, params) => {
       order.push('cache');
-      return originalGetOrExecute(query, executor, params);
+      return originalGetOrExecute(query, executor, source, params);
     }) as typeof orderingCache.getOrExecute;
     const orderingTool = new HealthQueryTool(orderingDb, orderingCache, orderingLoader);
 

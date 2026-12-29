@@ -6,10 +6,17 @@ export class TableLoader {
   private db: HealthDataDB;
   private catalog: FileCatalog;
   private inFlight = new Map<string, Promise<void>>();
+  private revision = 0;
 
   constructor(db: HealthDataDB, catalog: FileCatalog) {
     this.db = db;
     this.catalog = catalog;
+  }
+
+  // Even a query with no known table references can observe loads and drops
+  // through DuckDB metadata. There is no stable generation during either.
+  get generation(): number | null {
+    return this.inFlight.size === 0 ? this.revision : null;
   }
 
   async ensureTableLoaded(tableName: string): Promise<void> {
@@ -33,7 +40,11 @@ export class TableLoader {
   }
 
   private track(name: string, operation: Promise<void>): Promise<void> {
-    const pending = operation.finally(() => this.inFlight.delete(name));
+    const pending = operation.finally(() => {
+      // Failed and superseded imports can also have dropped the old table.
+      this.revision++;
+      this.inFlight.delete(name);
+    });
     this.inFlight.set(name, pending);
     return pending;
   }

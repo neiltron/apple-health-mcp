@@ -53,7 +53,8 @@ export class HealthQueryTool {
           rowCount: rows.length,
           executionTime
         };
-      }
+      },
+      this.loader
     );
     
     // Format result
