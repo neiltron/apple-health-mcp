@@ -123,7 +123,8 @@ export class HealthReportTool {
           rowCount: rows.length,
           executionTime: 0
         };
-      }
+      },
+      this.loader
     );
 
     return result.rows[0] || [];
