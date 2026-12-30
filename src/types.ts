@@ -41,4 +41,5 @@ export interface HealthReportArgs {
   start_date?: string;
   end_date?: string;
   include_metrics?: string[];
+  include_coverage?: boolean;
 }

@@ -130,9 +130,56 @@ Use `CAST(startDate AS VARCHAR)` to return the stored clock time as text. Output
 formatting does not change SQL date grouping or correct the import timezone model.
 
 `health_report` accepts `weekly`, `monthly`, or `custom` reports. Custom reports
-require `start_date` and `end_date` in `YYYY-MM-DD` form. Optional
-`include_metrics` values are `heart_rate`, `activity`, `sleep`, `workouts`, and
-`calories`.
+require `start_date` and `end_date` as real, zero-padded `YYYY-MM-DD` dates.
+Both endpoints are inclusive, so equal dates select one day. The server rejects
+malformed or nonexistent dates and ranges where `start_date` is later than
+`end_date` before loading any tables.
+
+Optional `include_metrics` values are `heart_rate`, `activity`, `sleep`, `workouts`, and
+`calories`. Set `include_coverage` to `true` to add daily counts to the selected
+heart rate, activity and calorie sections. Omit it or pass `false` for the
+usual report without coverage. Sleep and workouts are unchanged.
+
+## Daily coverage
+
+For example, request three days of steps:
+
+```json
+{
+  "report_type": "custom",
+  "start_date": "2025-01-01",
+  "end_date": "2025-01-03",
+  "include_metrics": ["activity"],
+  "include_coverage": true
+}
+```
+
+If one day recorded zero steps, one had no rows and one had overlapping
+observations, the Activity section returns this `coverage` alongside `data`:
+
+```json
+{ "daysWithRows": 2, "daysUsed": 1, "daysExcluded": 1, "daysWithoutRows": 1 }
+```
+
+- `daysWithRows` counts distinct local `startDate` dates in loaded rows.
+- `daysUsed` counts dates that contributed to the average, including valid
+  zeroes. A heart-rate date with both valid and invalid readings counts once
+  as used. For steps and energy the entire daily total must be usable.
+- `daysExcluded` counts dates with rows but no usable measurement for that
+  metric (`daysWithRows - daysUsed`).
+- `daysWithoutRows` counts the remaining dates in the inclusive period
+  (`period.days - daysWithRows`). Missing days never count as measured zeroes.
+
+Heart Rate and Activity return `coverage: null` if the corresponding table
+is absent. A present table with no rows in range instead reports all dates
+as `daysWithoutRows`. The Calories section reports the same counts separately
+in `coverage.active` and `coverage.basal`, each `null` if its table is absent.
+`coverage.pairedDays` counts dates usable for **both** components, the only
+ones used for the combined average. It is zero if either table is absent.
+
+These counts describe the loaded export, not expected sampling frequency or
+how much of each day a device was worn. One valid reading can make a heart-rate
+day usable.
 
 ## How `health_report` calculates totals
 

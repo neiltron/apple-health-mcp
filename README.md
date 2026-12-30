@@ -69,6 +69,10 @@ Start with `health_schema`; table names depend on the files in your export.
 See [Querying Apple Health data](https://github.com/neiltron/apple-health-mcp/blob/main/docs/querying.md)
 for the data model and working examples.
 
+For `health_report`, set `include_coverage: true` to see how many days had
+usable heart rate, step and calorie data, and how many had excluded or missing
+measurements. See [Daily coverage](https://github.com/neiltron/apple-health-mcp/blob/main/docs/querying.md#daily-coverage).
+
 `health_query` accepts one DuckDB analytical statement. See
 [Query safeguards](https://github.com/neiltron/apple-health-mcp/blob/main/docs/architecture.md#query-safeguards)
 for supported statements and restricted operations.

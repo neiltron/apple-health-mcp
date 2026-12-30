@@ -22,7 +22,7 @@ import { defaultRegistry } from "./importers/index.js";
 import { QueryCache } from "./core/cache.js";
 import { MemoryManager } from "./core/memory.js";
 import { HealthQueryTool } from "./tools/health-query.js";
-import { HealthReportTool } from "./tools/health-report.js";
+import { HealthReportTool, InvalidReportPeriodError } from "./tools/health-report.js";
 import { HealthSchemaTool } from "./tools/health-schema.js";
 import { jsonReplacer } from "./utils.js";
 import { PROMPTS, buildPromptMessages } from "./prompts.js";
@@ -65,12 +65,17 @@ const healthReportInputSchema = {
     end_date: {
       type: "string",
       format: "date",
-      description: "End date for custom reports (YYYY-MM-DD)"
+      description: "Inclusive end date for custom reports (YYYY-MM-DD), on or after start_date"
     },
     include_metrics: {
       type: "array",
       items: { type: "string" },
       description: "Metrics to include (default: all)"
+    },
+    include_coverage: {
+      type: "boolean",
+      default: false,
+      description: "Include daily coverage counts for heart rate, activity and calories from loaded rows"
     }
   },
   required: ["report_type"]
@@ -258,6 +263,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     
     if (error instanceof McpError) {
       throw error;
+    }
+    if (error instanceof InvalidReportPeriodError) {
+      throw new McpError(ErrorCode.InvalidParams, error.message);
     }
     
     throw new McpError(

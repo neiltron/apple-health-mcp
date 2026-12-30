@@ -26,15 +26,58 @@ function exclusionReason(overlap: boolean, invalid: boolean): string {
   return reasons.join('; ');
 }
 
+interface DayCoverage {
+  daysWithRows: number;
+  daysUsed: number;
+  daysExcluded: number;
+  daysWithoutRows: number;
+}
+
+interface CalorieCoverage {
+  active: DayCoverage | null;
+  basal: DayCoverage | null;
+  pairedDays: number;
+}
+
 interface ReportSection {
   title: string;
   data: any;
   summary: string;
+  coverage?: DayCoverage | CalorieCoverage | null;
 }
 
 interface DateRange {
   start: string;
   end: string;
+}
+
+interface ReportPeriod extends DateRange {
+  days: number;
+}
+
+export class InvalidReportPeriodError extends Error {}
+
+// Only canonical date-only strings parse consistently at UTC midnight.
+// Round-trip to reject dates like February 30 that JS silently normalizes.
+function reportDateMillis(value: string): number {
+  const date = new Date(value);
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
+    !Number.isFinite(date.getTime()) ||
+    date.toISOString().slice(0, 10) !== value
+  ) {
+    throw new InvalidReportPeriodError('Report dates must be valid calendar dates in YYYY-MM-DD form');
+  }
+  return date.getTime();
+}
+
+// Day counts are bounded by the period. Serialize them as numbers rather
+// than passing DuckDB's bigint counts through the MCP string conversion.
+function dayCoverage(period: ReportPeriod, used: bigint, excluded: bigint | null): DayCoverage {
+  const daysUsed = Number(used);
+  const daysExcluded = Number(excluded ?? 0);
+  const daysWithRows = daysUsed + daysExcluded;
+  return { daysWithRows, daysUsed, daysExcluded, daysWithoutRows: period.days - daysWithRows };
 }
 
 const DEFAULT_METRICS = ['heart_rate', 'activity', 'sleep', 'workouts', 'calories'];
@@ -53,10 +96,11 @@ export class HealthReportTool {
   }
 
   async execute(args: HealthReportArgs): Promise<any> {
-    const { report_type, start_date, end_date, include_metrics } = args;
+    const { report_type, start_date, end_date, include_metrics, include_coverage = false } = args;
 
     // Determine date range
     const dateRange = this.getDateRange(report_type, start_date, end_date);
+    const period = { ...dateRange, days: this.daysBetween(dateRange.start, dateRange.end) };
 
     // Determine which metrics to include
     const metrics = include_metrics ?? DEFAULT_METRICS;
@@ -67,18 +111,17 @@ export class HealthReportTool {
     // A load or query failure stops the report so the MCP server returns a tool
     // error. Absent metrics are reported as missing sections, not as failures.
     for (const metric of metrics) {
-      const section = await this.generateSection(metric, dateRange);
-      if (section) sections.push(section);
+      const section = await this.generateSection(metric, period);
+      if (!section) continue;
+      // Keep the same aggregate SQL and cache entries with either flag value.
+      if (!include_coverage) delete section.coverage;
+      sections.push(section);
     }
 
     // Create final report
     return {
       title: this.getReportTitle(report_type, dateRange),
-      period: {
-        start: dateRange.start,
-        end: dateRange.end,
-        days: this.daysBetween(dateRange.start, dateRange.end)
-      },
+      period,
       generatedAt: new Date().toISOString(),
       sections,
       summary: sections.map(s => s.summary).join('. ')
@@ -94,7 +137,7 @@ export class HealthReportTool {
 
     if (type === 'custom') {
       if (!startDate || !endDate) {
-        throw new Error('Start and end dates required for custom reports');
+        throw new InvalidReportPeriodError('Start and end dates required for custom reports');
       }
       return { start: startDate, end: endDate };
     }
@@ -154,7 +197,7 @@ export class HealthReportTool {
 
   private async generateSection(
     metric: string,
-    dateRange: DateRange
+    dateRange: ReportPeriod
   ): Promise<ReportSection | null> {
     switch (metric) {
       case 'heart_rate':
@@ -180,9 +223,9 @@ export class HealthReportTool {
       WHERE DATE(startDate) BETWEEN '${range.start}' AND '${range.end}'`;
   }
 
-  private async generateHeartRateSection(dateRange: DateRange): Promise<ReportSection> {
+  private async generateHeartRateSection(dateRange: ReportPeriod): Promise<ReportSection> {
     const [table] = await this.ensureTables(['hkquantitytypeidentifierheartrate']);
-    if (!table) return this.missingSection('Heart Rate', 'heart rate');
+    if (!table) return { ...this.missingSection('Heart Rate', 'heart rate'), coverage: null };
 
     const query = `
       WITH readings AS (
@@ -195,11 +238,13 @@ export class HealthReportTool {
         ROUND(MAX(bpm) FILTER (WHERE isfinite(bpm)), 1) AS max_hr,
         COUNT(*) FILTER (WHERE isfinite(bpm)) AS total_readings,
         COUNT(DISTINCT DATE(startDate)) FILTER (WHERE isfinite(bpm)) AS days_with_data,
-        COUNT(*) - total_readings AS excluded
+        COUNT(*) - total_readings AS excluded,
+        COUNT(DISTINCT DATE(startDate)) - days_with_data AS excluded_days
       FROM readings
     `;
-    const [avgHr, minHr, maxHr, readings, days, excluded] = await this.runQuery(query);
-    if (!readings && !excluded) return this.missingSection('Heart Rate', 'heart rate');
+    const [avgHr, minHr, maxHr, readings, days, excluded, excludedDays] = await this.runQuery(query);
+    const coverage = dayCoverage(dateRange, days, excludedDays);
+    if (!readings && !excluded) return { ...this.missingSection('Heart Rate', 'heart rate'), coverage };
 
     // Matching local timestamps and source labels do not identify a sample.
     // Avoid guessing which readings to discard and state the weighting.
@@ -209,6 +254,7 @@ export class HealthReportTool {
       : 'Heart rate unavailable';
     return {
       title: 'Heart Rate',
+      coverage,
       data: {
         average: avgHr,
         minimum: minHr,
@@ -220,9 +266,9 @@ export class HealthReportTool {
     };
   }
 
-  private async generateActivitySection(dateRange: DateRange): Promise<ReportSection> {
+  private async generateActivitySection(dateRange: ReportPeriod): Promise<ReportSection> {
     const [table] = await this.ensureTables(['hkquantitytypeidentifierstepcount']);
-    if (!table) return this.missingSection('Activity', 'activity');
+    if (!table) return { ...this.missingSection('Activity', 'activity'), coverage: null };
 
     const query = `
       WITH observations AS (
@@ -239,13 +285,15 @@ export class HealthReportTool {
       FROM (${DAILY_TOTALS})
     `;
     const [avgSteps, totalSteps, activeDays, excluded, overlap, invalid] = await this.runQuery(query);
-    if (!activeDays && !excluded) return this.missingSection('Activity', 'activity');
+    const coverage = dayCoverage(dateRange, activeDays, excluded);
+    if (!activeDays && !excluded) return { ...this.missingSection('Activity', 'activity'), coverage };
 
     const average = activeDays
       ? `Average ${Number(avgSteps).toLocaleString()} steps/day across ${counted(activeDays, 'day')}`
       : 'Step average unavailable';
     return {
       title: 'Activity',
+      coverage,
       data: { averageDailySteps: avgSteps, totalSteps, activeDays },
       summary: excluded
         ? `${average}; total withheld; excluded ${counted(excluded, 'day')} (${exclusionReason(overlap, invalid)})`
@@ -375,10 +423,16 @@ export class HealthReportTool {
     };
   }
 
-  private async generateCaloriesSection(dateRange: DateRange): Promise<ReportSection> {
+  private async generateCaloriesSection(dateRange: ReportPeriod): Promise<ReportSection> {
     const active = 'hkquantitytypeidentifieractiveenergyburned';
-    const tables = await this.ensureTables([active, 'hkquantitytypeidentifierbasalenergyburned']);
-    if (tables.length === 0) return this.missingSection('Calories', 'calories');
+    const basal = 'hkquantitytypeidentifierbasalenergyburned';
+    const tables = await this.ensureTables([active, basal]);
+    if (tables.length === 0) {
+      return {
+        ...this.missingSection('Calories', 'calories'),
+        coverage: { active: null, basal: null, pairedDays: 0 }
+      };
+    }
 
     const sources = [];
     for (const table of tables) {
@@ -420,7 +474,12 @@ export class HealthReportTool {
       avgActive, avgBasal, avgTotal, activeDays, basalDays, pairedDays, days,
       excludedActive, excludedBasal, overlap, invalid
     }] = await this.runQuery(query);
-    if (!days) return this.missingSection('Calories', 'calories');
+    const coverage = {
+      active: tables.includes(active) ? dayCoverage(dateRange, activeDays, excludedActive) : null,
+      basal: tables.includes(basal) ? dayCoverage(dateRange, basalDays, excludedBasal) : null,
+      pairedDays: Number(pairedDays)
+    };
+    if (!days) return { ...this.missingSection('Calories', 'calories'), coverage };
 
     const average = (value: number | null, count: bigint) =>
       value === null ? 'unavailable' : `${value} kcal/day (${counted(count, 'day')})`;
@@ -428,6 +487,7 @@ export class HealthReportTool {
       `basal ${average(avgBasal, basalDays)}, combined ${average(avgTotal, pairedDays)}`;
     return {
       title: 'Calories',
+      coverage,
       data: {
         averageActiveCalories: avgActive,
         averageBasalCalories: avgBasal,
@@ -460,9 +520,11 @@ export class HealthReportTool {
   }
 
   private daysBetween(start: string, end: string): number {
-    const startDate = new Date(start);
-    const endDate = new Date(end);
-    const diffTime = Math.abs(endDate.getTime() - startDate.getTime());
-    return Math.floor(diffTime / (1000 * 60 * 60 * 24)) + 1;
+    const startTime = reportDateMillis(start);
+    const endTime = reportDateMillis(end);
+    if (startTime > endTime) {
+      throw new InvalidReportPeriodError('start_date must be on or before end_date');
+    }
+    return (endTime - startTime) / (1000 * 60 * 60 * 24) + 1;
   }
 }

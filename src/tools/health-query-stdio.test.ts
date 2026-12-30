@@ -193,6 +193,77 @@ describe('built MCP stdio query guardrails', () => {
     }
   }, 20_000);
 
+  test('health_report advertises and validates optional boolean coverage over stdio', async () => {
+    const reportDir = mkdtempSync(join(dataDir, 'report-'));
+    const stamp = '2025-01-01 12:00:00 +0000';
+    for (const [metric, value] of [
+      ['HeartRate', 'bpm,70'], ['StepCount', 'count,0'],
+      ['ActiveEnergyBurned', 'kcal,50'], ['BasalEnergyBurned', 'kcal,100']
+    ]) {
+      writeCsv(reportDir, `HKQuantityTypeIdentifier${metric}.csv`, 'startDate,endDate,unit,value', [
+        `${stamp},${stamp},${value}`
+      ]);
+    }
+    const child = spawn('node', [serverPath], {
+      env: { ...process.env, TZ: 'Europe/Berlin', HEALTH_DATA_DIR: reportDir, MAX_MEMORY_MB: '512' },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    child.stderr.resume();
+    const session = protocolSession(child);
+    try {
+      await session.initialize();
+      const listing = await session.request(2, 'tools/list', {});
+      // SAFETY: the server returns a list of tool descriptions; check the report schema below.
+      const { tools } = listing.result as { tools: JsonRpcObject[] };
+      expect(tools.find(tool => tool.name === 'health_report')).toMatchObject({
+        inputSchema: { properties: { include_coverage: { type: 'boolean', default: false } } }
+      });
+
+      const args = { report_type: 'custom', start_date: '2025-01-01', end_date: '2025-01-01' };
+      let id = 3;
+      const call = (options: JsonRpcObject) => session.request(id++, 'tools/call', {
+        name: 'health_report', arguments: { ...args, ...options }
+      });
+      for (const invalid of ['true', 1, null]) {
+        const rejected = await call({ include_coverage: invalid });
+        expect(rejected.error?.code).toBe(-32602);
+        expect(rejected.error?.message).toContain('include_coverage');
+      }
+      for (const dates of [
+        { start_date: '2025-03-05', end_date: '2025-3-6' },
+        { start_date: '2025-02-29', end_date: '2025-03-01' },
+        { start_date: '2025-03-06', end_date: '2025-03-05' }
+      ]) {
+        const rejected = await call({ ...dates, include_coverage: true });
+        expect(rejected.error?.code).toBe(-32602);
+      }
+      const report = async (options: JsonRpcObject) => {
+        const response = await call(options);
+        expect(response.error).toBeUndefined();
+        // SAFETY: verify the MCP text content before parsing the report.
+        const result = response.result as { content: Array<{ type: string; text: string }> };
+        expect(result.content[0].type).toBe('text');
+        return JSON.parse(result.content[0].text);
+      };
+      const original = await report({});
+      const extended = await report({ include_coverage: true });
+      const disabled = await report({ include_coverage: false });
+      for (const section of original.sections) expect(section).not.toHaveProperty('coverage');
+      expect(disabled.sections).toEqual(original.sections);
+      expect(extended.summary).toBe(original.summary);
+      const day = { daysWithRows: 1, daysUsed: 1, daysExcluded: 0, daysWithoutRows: 0 };
+      expect(extended.sections).toEqual([
+        { ...original.sections[0], coverage: day },
+        { ...original.sections[1], coverage: day },
+        original.sections[2],
+        original.sections[3],
+        { ...original.sections[4], coverage: { active: day, basal: day, pairedDays: 1 } }
+      ]);
+    } finally {
+      await stopChild(child);
+    }
+  }, 20_000);
+
   test('concurrent cold requests can both read StepCount', async () => {
     writeCsv(dataDir, 'HKQuantityTypeIdentifierStepCount.csv', 'startDate,unit,value', [
       '2020-01-01 12:00:00 +0000,count,1200'
