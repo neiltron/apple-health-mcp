@@ -384,6 +384,26 @@ async function customReport(write: (dir: string) => void, includeCoverage = fals
   }
 }
 
+test('sleep counts legacy and current asleep labels but not Awake or InBed', async () => {
+  const result = await customReport(dir => {
+    const sleep = 'HKCategoryTypeIdentifierSleepAnalysis';
+    writeCsv(dir, `${sleep}.csv`, CATEGORY_HEADER, [
+      `${sleep},Watch,,,,2025-01-01 01:00:00 +0000,2025-01-01 07:00:00 +0000,HKCategoryValueSleepAnalysisAsleep`,
+      `${sleep},Watch,,,,2025-01-02 00:00:00 +0000,2025-01-02 01:00:00 +0000,HKCategoryValueSleepAnalysisAsleepUnspecified`,
+      `${sleep},Watch,,,,2025-01-02 01:00:00 +0000,2025-01-02 05:00:00 +0000,HKCategoryValueSleepAnalysisAsleepCore`,
+      `${sleep},Watch,,,,2025-01-02 05:00:00 +0000,2025-01-02 05:30:00 +0000,HKCategoryValueSleepAnalysisAwake`,
+      `${sleep},Watch,,,,2025-01-02 05:30:00 +0000,2025-01-02 06:30:00 +0000,HKCategoryValueSleepAnalysisAsleepDeep`,
+      `${sleep},Watch,,,,2025-01-02 06:30:00 +0000,2025-01-02 08:30:00 +0000,HKCategoryValueSleepAnalysisAsleepREM`,
+      `${sleep},Watch,,,,2025-01-03 00:00:00 +0000,2025-01-03 09:00:00 +0000,HKCategoryValueSleepAnalysisInBed`
+    ]);
+  });
+  const data = sectionByTitle(result, 'Sleep').data;
+  expect(Number(data.nightsTracked)).toBe(2);
+  expect(data.minimumHours).toBe(6);
+  expect(data.maximumHours).toBe(8);
+  expect(data.averageHours).toBe(7);
+});
+
 test('sleep unions nested, duplicate and overlapping stages but not adjacent start dates', async () => {
   const result = await customReport(dir => {
     const sleep = 'HKCategoryTypeIdentifierSleepAnalysis';

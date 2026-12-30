@@ -31,6 +31,26 @@ const DRIFT_TEXT_ROWS = 500;
 const RECENT_ANCHOR = new Date('2020-06-01T00:00:00Z');
 const OLD_ANCHOR = new Date('2010-01-15T00:00:00Z');
 
+// Synthetic text labels, including old and new names for the same category values.
+const CATEGORY_LABELS = {
+  SleepAnalysis: [
+    'HKCategoryValueSleepAnalysisAsleep',
+    'HKCategoryValueSleepAnalysisAsleepUnspecified',
+    'HKCategoryValueSleepAnalysisAsleepCore',
+    'HKCategoryValueSleepAnalysisAsleepDeep',
+    'HKCategoryValueSleepAnalysisAsleepREM',
+    'HKCategoryValueSleepAnalysisAwake',
+    'HKCategoryValueSleepAnalysisInBed'
+  ],
+  AppleStandHour: ['HKCategoryValueAppleStandHourStood', 'HKCategoryValueAppleStandHourIdle'],
+  MenstrualFlow: ['HKCategoryValueMenstrualFlowLight', 'HKCategoryValueVaginalBleedingLight'],
+  OvulationTestResult: [
+    'HKCategoryValueOvulationTestResultPositive',
+    'HKCategoryValueOvulationTestResultLuteinizingHormoneSurge',
+    'HKCategoryValueOvulationTestResultEstrogenSurge'
+  ]
+};
+
 function quantityRow(start: string, value: number): string {
   return `HKQuantityTypeIdentifierHeartRate,Apple Watch,10.0,Watch7,1,${start},${start},count/min,${value}`;
 }
@@ -61,31 +81,20 @@ beforeAll(async () => {
   );
 
   // Category shape: no unit column, value is a text label
-  const stages = [
-    'HKCategoryValueSleepAnalysisAsleepCore',
-    'HKCategoryValueSleepAnalysisAsleepDeep',
-    'HKCategoryValueSleepAnalysisAsleepREM',
-    'HKCategoryValueSleepAnalysisInBed'
-  ];
-  const sleepRows: string[] = [];
-  for (let i = 0; i < 40; i++) {
-    const start = formatTimestamp(daysAfter(RECENT_ANCHOR, i % 30));
-    sleepRows.push(
-      `HKCategoryTypeIdentifierSleepAnalysis,Apple Watch,10.0,Watch7,1,${start},${start},${stages[i % stages.length]}`
-    );
+  for (const [metric, labels] of Object.entries(CATEGORY_LABELS)) {
+    const type = `HKCategoryTypeIdentifier${metric}`;
+    const rows = labels.map((label, i) => {
+      const start = formatTimestamp(daysAfter(RECENT_ANCHOR, i));
+      return `${type},Apple Watch,10.0,Watch7,1,${start},${start},${label}`;
+    });
+    if (metric === 'SleepAnalysis') {
+      for (let i = 0; i < OLD_ROWS; i++) {
+        const start = formatTimestamp(daysAfter(OLD_ANCHOR, i));
+        rows.push(`${type},Apple Watch,10.0,Watch7,1,${start},${start},HKCategoryValueSleepAnalysisAsleepDeep`);
+      }
+    }
+    writeCsv(dataDir, `${type}.csv`, CATEGORY_HEADER, rows);
   }
-  for (let i = 0; i < OLD_ROWS; i++) {
-    const start = formatTimestamp(daysAfter(OLD_ANCHOR, i));
-    sleepRows.push(
-      `HKCategoryTypeIdentifierSleepAnalysis,Apple Watch,10.0,Watch7,1,${start},${start},HKCategoryValueSleepAnalysisAsleepDeep`
-    );
-  }
-  writeCsv(
-    dataDir,
-    'HKCategoryTypeIdentifierSleepAnalysis.csv',
-    CATEGORY_HEADER,
-    sleepRows
-  );
 
   // Workout shape: no unit and no value column
   const workoutRows: string[] = [];
@@ -288,7 +297,7 @@ describe('TableLoader category tables', () => {
     const result = await db.execute(
       'SELECT COUNT(*) as count FROM hkcategorytypeidentifiersleepanalysis'
     );
-    expect(Number(result[0].count)).toBe(40 + OLD_ROWS);
+    expect(Number(result[0].count)).toBe(CATEGORY_LABELS.SleepAnalysis.length + OLD_ROWS);
 
     const oldStage = await db.execute(`
       SELECT valueText, value
@@ -302,19 +311,18 @@ describe('TableLoader category tables', () => {
     expect(oldStage[0].value).toBeNull();
   });
 
-  test('preserves the stage label in valueText with a null numeric value', async () => {
-    await loader.ensureTableLoaded('hkcategorytypeidentifiersleepanalysis');
-
-    const rows = await db.execute(`
-      SELECT valueText, value
-      FROM hkcategorytypeidentifiersleepanalysis
-      WHERE valueText = 'HKCategoryValueSleepAnalysisAsleepREM'
-      LIMIT 1
-    `);
-    expect(rows.length).toBe(1);
-    expect(rows[0].valueText).toBe('HKCategoryValueSleepAnalysisAsleepREM');
-    expect(rows[0].value).toBeNull();
-  });
+  for (const [metric, labels] of Object.entries(CATEGORY_LABELS)) {
+    test(`preserves every ${metric} label in valueText with a null numeric value`, async () => {
+      const table = `hkcategorytypeidentifier${metric.toLowerCase()}`;
+      await loader.ensureTableLoaded(table);
+      const rows = await db.execute(`
+        SELECT valueText, value FROM ${table}
+        WHERE startDate >= TIMESTAMP '2020-01-01'
+        ORDER BY startDate
+      `);
+      expect(rows).toEqual(labels.map(valueText => ({ valueText, value: null })));
+    });
+  }
 
   test('has no unit column', async () => {
     await loader.ensureTableLoaded('hkcategorytypeidentifiersleepanalysis');
