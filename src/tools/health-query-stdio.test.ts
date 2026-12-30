@@ -194,11 +194,18 @@ describe('built MCP stdio query guardrails', () => {
   }, 20_000);
 
   test('health_report advertises and validates optional boolean coverage over stdio', async () => {
-    writeCsv(dataDir, 'HKQuantityTypeIdentifierHeartRate.csv', 'startDate,unit,value', [
-      '2025-01-01 12:00:00 +0000,bpm,70'
-    ]);
+    const reportDir = mkdtempSync(join(dataDir, 'report-'));
+    const stamp = '2025-01-01 12:00:00 +0000';
+    for (const [metric, value] of [
+      ['HeartRate', 'bpm,70'], ['StepCount', 'count,0'],
+      ['ActiveEnergyBurned', 'kcal,50'], ['BasalEnergyBurned', 'kcal,100']
+    ]) {
+      writeCsv(reportDir, `HKQuantityTypeIdentifier${metric}.csv`, 'startDate,endDate,unit,value', [
+        `${stamp},${stamp},${value}`
+      ]);
+    }
     const child = spawn('node', [serverPath], {
-      env: { ...process.env, HEALTH_DATA_DIR: dataDir, MAX_MEMORY_MB: '512' },
+      env: { ...process.env, TZ: 'Europe/Berlin', HEALTH_DATA_DIR: reportDir, MAX_MEMORY_MB: '512' },
       stdio: ['pipe', 'pipe', 'pipe']
     });
     child.stderr.resume();
@@ -222,6 +229,14 @@ describe('built MCP stdio query guardrails', () => {
         expect(rejected.error?.code).toBe(-32602);
         expect(rejected.error?.message).toContain('include_coverage');
       }
+      for (const dates of [
+        { start_date: '2025-03-05', end_date: '2025-3-6' },
+        { start_date: '2025-02-29', end_date: '2025-03-01' },
+        { start_date: '2025-03-06', end_date: '2025-03-05' }
+      ]) {
+        const rejected = await call({ ...dates, include_coverage: true });
+        expect(rejected.error?.code).toBe(-32602);
+      }
       const report = async (options: JsonRpcObject) => {
         const response = await call(options);
         expect(response.error).toBeUndefined();
@@ -236,10 +251,14 @@ describe('built MCP stdio query guardrails', () => {
       for (const section of original.sections) expect(section).not.toHaveProperty('coverage');
       expect(disabled.sections).toEqual(original.sections);
       expect(extended.summary).toBe(original.summary);
-      expect(extended.sections[0]).toEqual({
-        ...original.sections[0],
-        coverage: { daysWithRows: 1, daysUsed: 1, daysExcluded: 0, daysWithoutRows: 0 }
-      });
+      const day = { daysWithRows: 1, daysUsed: 1, daysExcluded: 0, daysWithoutRows: 0 };
+      expect(extended.sections).toEqual([
+        { ...original.sections[0], coverage: day },
+        { ...original.sections[1], coverage: day },
+        original.sections[2],
+        original.sections[3],
+        { ...original.sections[4], coverage: { active: day, basal: day, pairedDays: 1 } }
+      ]);
     } finally {
       await stopChild(child);
     }

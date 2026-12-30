@@ -238,6 +238,38 @@ describe('HealthReportTool over a historical period', () => {
   });
 });
 
+test('custom dates must be real and ordered before loading; leap day is inclusive', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'health-report-period-'));
+  const database = new HealthDataDB({ dataDir: dir, maxMemoryMB: 512 });
+  try {
+    quantities(dir, 'HeartRate', [
+      'Watch,2024-02-29 12:00:00 +0000,2024-02-29 12:00:00 +0000,bpm,75'
+    ]);
+    await database.initialize();
+    const catalog = new FileCatalog(dir, defaultRegistry());
+    await catalog.initialize();
+    const tool = new HealthReportTool(database, new QueryCache(100), catalog, new TableLoader(database, catalog));
+    const custom = (start: string, end: string, coverage: boolean) => tool.execute({
+      report_type: 'custom', start_date: start, end_date: end, include_coverage: coverage
+    });
+
+    await expect(custom('2025-03-05', '2025-3-6', true)).rejects.toThrow('YYYY-MM-DD');
+    await expect(custom('2025-02-29', '2025-03-01', false)).rejects.toThrow('YYYY-MM-DD');
+    await expect(custom('2025-01-01', '2025-13-01', true)).rejects.toThrow('YYYY-MM-DD');
+    await expect(custom('2025-03-06', '2025-03-05', true)).rejects.toThrow('on or before');
+    expect(catalog.getLoadedTables()).toEqual([]);
+
+    const leap = await custom('2024-02-29', '2024-03-01', true);
+    expect(leap.period.days).toBe(2);
+    expect(sectionByTitle(leap, 'Heart Rate').coverage).toEqual({
+      daysWithRows: 1, daysUsed: 1, daysExcluded: 0, daysWithoutRows: 1
+    });
+  } finally {
+    await database.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 describe('HealthReportTool when a table cannot load', () => {
   test('fails the report instead of calling the metric absent', async () => {
     const brokenDir = mkdtempSync(join(tmpdir(), 'health-report-broken-'));

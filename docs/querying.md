@@ -130,8 +130,12 @@ Use `CAST(startDate AS VARCHAR)` to return the stored clock time as text. Output
 formatting does not change SQL date grouping or correct the import timezone model.
 
 `health_report` accepts `weekly`, `monthly`, or `custom` reports. Custom reports
-require `start_date` and `end_date` in `YYYY-MM-DD` form. Optional
-`include_metrics` values are `heart_rate`, `activity`, `sleep`, `workouts`, and
+require `start_date` and `end_date` as real, zero-padded `YYYY-MM-DD` dates.
+Both endpoints are inclusive, so equal dates select one day. The server rejects
+malformed or nonexistent dates and ranges where `start_date` is later than
+`end_date` before loading any tables.
+
+Optional `include_metrics` values are `heart_rate`, `activity`, `sleep`, `workouts`, and
 `calories`. Set `include_coverage` to `true` to add daily counts to the selected
 heart rate, activity and calorie sections. Omit it or pass `false` for the
 usual report without coverage. Sleep and workouts are unchanged.

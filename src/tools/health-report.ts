@@ -55,6 +55,22 @@ interface ReportPeriod extends DateRange {
   days: number;
 }
 
+export class InvalidReportPeriodError extends Error {}
+
+// Only canonical date-only strings parse consistently at UTC midnight.
+// Round-trip to reject dates like February 30 that JS silently normalizes.
+function reportDateMillis(value: string): number {
+  const date = new Date(value);
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
+    !Number.isFinite(date.getTime()) ||
+    date.toISOString().slice(0, 10) !== value
+  ) {
+    throw new InvalidReportPeriodError('Report dates must be valid calendar dates in YYYY-MM-DD form');
+  }
+  return date.getTime();
+}
+
 // Day counts are bounded by the period. Serialize them as numbers rather
 // than passing DuckDB's bigint counts through the MCP string conversion.
 function dayCoverage(period: ReportPeriod, used: bigint, excluded: bigint | null): DayCoverage {
@@ -121,7 +137,7 @@ export class HealthReportTool {
 
     if (type === 'custom') {
       if (!startDate || !endDate) {
-        throw new Error('Start and end dates required for custom reports');
+        throw new InvalidReportPeriodError('Start and end dates required for custom reports');
       }
       return { start: startDate, end: endDate };
     }
@@ -504,9 +520,11 @@ export class HealthReportTool {
   }
 
   private daysBetween(start: string, end: string): number {
-    const startDate = new Date(start);
-    const endDate = new Date(end);
-    const diffTime = Math.abs(endDate.getTime() - startDate.getTime());
-    return Math.floor(diffTime / (1000 * 60 * 60 * 24)) + 1;
+    const startTime = reportDateMillis(start);
+    const endTime = reportDateMillis(end);
+    if (startTime > endTime) {
+      throw new InvalidReportPeriodError('start_date must be on or before end_date');
+    }
+    return (endTime - startTime) / (1000 * 60 * 60 * 24) + 1;
   }
 }
