@@ -38,6 +38,23 @@ For Claude Desktop, add the following to
 Restart the client after changing its configuration. Other MCP clients can use
 the same command, arguments, environment, and `stdio` transport.
 
+### Upgrades and compatibility
+
+Check [GitHub Releases](https://github.com/neiltron/apple-health-mcp/releases)
+for changes to report calculations and accepted inputs, and for upgrade steps.
+For notifications, choose **Watch → Custom → Releases** on the repository.
+
+The `npx` example above is unpinned. A later launch may pick up a new release
+(even a new major version) or reuse a local or cached copy. To control updates,
+replace `@neiltron/apple-health-mcp` in `args`:
+
+- `@neiltron/apple-health-mcp@1.4.7` pins the server to 1.4.7 until you change it.
+- `@neiltron/apple-health-mcp@1` allows updates within 1.x only.
+
+To roll back, pin the exact version that last worked for you. Older versions
+may lack fixes or options and give different results. Keep `-y` and
+`HEALTH_DATA_DIR` unchanged and restart the MCP client after any version change.
+
 ### Environment variables
 
 | Variable | Required | Default | Purpose |
