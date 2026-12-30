@@ -30,7 +30,7 @@ record overlapping rows, so naïve sums may overcount some metrics.
 
 ## Quantity examples
 
-Daily heart-rate statistics:
+Daily heart-rate statistics for readings already expressed in beats per minute:
 
 ```sql
 SELECT
@@ -41,6 +41,7 @@ SELECT
   COUNT(*) AS readings
 FROM hkquantitytypeidentifierheartrate
 WHERE startDate >= CURRENT_DATE - INTERVAL '7 days'
+  AND LOWER(TRIM(unit)) IN ('count/min', 'bpm')
 GROUP BY DATE(startDate)
 ORDER BY date DESC;
 ```
@@ -76,7 +77,8 @@ GROUP BY DATE(startDate), valueText
 ORDER BY night DESC, stage;
 ```
 
-Total asleep time excludes awake and in-bed rows by matching asleep labels:
+Matching asleep labels excludes awake and in-bed rows. This raw sum still
+counts overlapping time twice; use `health_report` to combine overlaps:
 
 ```sql
 SELECT
@@ -131,6 +133,58 @@ formatting does not change SQL date grouping or correct the import timezone mode
 require `start_date` and `end_date` in `YYYY-MM-DD` form. Optional
 `include_metrics` values are `heart_rate`, `activity`, `sleep`, `workouts`, and
 `calories`.
+
+## How `health_report` calculates totals
+
+Reports select rows by `startDate` in the inclusive date range. They compare
+only those rows, using the stored local clock times described above, not UTC
+instants or Apple Health's device priorities. An interval that starts before the
+range is ignored even if it ends inside the range. Conversely, the full interval
+counts if it starts inside the range. Changing the range can therefore change
+which overlaps are detected and which daily totals are available.
+
+A `null` measurement means the report cannot give that number, not that it was
+zero. A section with no records still returns `data: {}`. Negative step counts,
+energy measurements (including workout energy) and heart rates are invalid;
+recorded zeroes are valid. Check the section summary for exclusions. These
+counts cover loaded rows only: the importer already omits unparseable starts
+and rows with a blank `value` field before reporting.
+
+- **Sleep:** Count the union of positive-duration asleep intervals across
+  sources and stages. Ignore awake and in-bed rows. A chain of overlapping
+  intervals counts once on its earliest start date, even across midnight.
+  Adjacent intervals stay separate. `nightsTracked` counts distinct start dates
+  after merging, not inferred sleep sessions. The summary counts excluded
+  asleep intervals with missing, equal or earlier end times. If none are valid,
+  the hours are `null`, not zero.
+- **Steps and energy:** Add only non-overlapping observations of each metric.
+  Adjacent intervals are fine. A point sample is valid unless it falls inside
+  another interval or shares a start time. Overlaps within or between sources,
+  invalid values or intervals, and missing or unsupported units exclude the
+  affected start dates for that metric. Other days still contribute to averages.
+  Steps require `count`; `activeDays` counts usable dates and `totalSteps` is
+  withheld if any step date was excluded.
+- **Calories:** Active and basal energy are separate metrics. Each average uses
+  its own usable dates; the combined average uses only dates with both. For
+  example, an export with just active energy has `null` basal and combined
+  averages. Energy is reported in kcal. Supported units are case-sensitive:
+  `1 kcal` = [`1 Cal`](https://developer.apple.com/documentation/healthkit/hkunit/largecalorie())
+  = [`1000 cal`](https://developer.apple.com/documentation/healthkit/hkunit/smallcalorie())
+  = `4.184 kJ` = `4184 J`.
+- **Heart rate:** Each valid reading counts equally, regardless of duration.
+  Even matching source labels, timestamps and values do not reliably identify
+  a single sample, so duplicates can influence the average and reading count.
+  `count/min` and `bpm` are beats per minute; `count/s` is multiplied by 60.
+  Invalid values and missing or unsupported units are excluded from statistics
+  and reading counts.
+- **Workouts:** `totalWorkouts` counts records. `totalHours` sums their recorded
+  timestamp spans, not the exported `duration`. When records overlap, the
+  report also gives `distinctHours` (time counted once) and withholds
+  `totalCalories`. Missing or reversed end times prevent duration and energy
+  totals. For energy, `totalEnergyBurned` must include a supported unit (e.g.
+  `418.4 kJ`) or have one in `totalEnergyBurnedUnit`. If both give a unit they
+  must match. A bare `400` alone does **not** establish kcal. Any missing,
+  invalid or ambiguous workout energy withholds the total, not just that row.
 
 ## Available history
 

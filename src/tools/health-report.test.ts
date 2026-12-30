@@ -185,7 +185,11 @@ describe('HealthReportTool workouts', () => {
     const data = sectionByTitle(report, 'Workouts').data;
     expect(Number(data.totalWorkouts)).toBe(10);
     expect(Number(data.workoutTypes)).toBe(2);
-    expect(Number(data.totalCalories)).toBe(4000);
+    // The two 30-minute records each day coincide, and their bare 400s
+    // don't establish a unit. Neither is a basis for claiming 4000 kcal.
+    expect(data.totalCalories).toBeNull();
+    expect(data.distinctHours).toBe(2.5);
+    expect(sectionByTitle(report, 'Workouts').summary).toContain('overlap');
   });
 
   test('derives hours from timestamps, not the duration column', () => {
@@ -327,4 +331,258 @@ describe('HealthReportTool workout kind exclusion', () => {
     await kindDb.close();
     rmSync(kindDir, { recursive: true, force: true });
   });
+});
+
+async function customReport(write: (dir: string) => void) {
+  const dir = mkdtempSync(join(tmpdir(), 'health-report-accuracy-'));
+  const database = new HealthDataDB({ dataDir: dir, maxMemoryMB: 512 });
+  try {
+    write(dir);
+    await database.initialize();
+    const catalog = new FileCatalog(dir, defaultRegistry());
+    await catalog.initialize();
+    const loader = new TableLoader(database, catalog);
+    return await new HealthReportTool(database, new QueryCache(100), catalog, loader).execute({
+      report_type: 'custom', start_date: '2025-01-01', end_date: '2025-01-03'
+    });
+  } finally {
+    await database.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('sleep unions nested, duplicate and overlapping stages but not adjacent start dates', async () => {
+  const result = await customReport(dir => {
+    const sleep = 'HKCategoryTypeIdentifierSleepAnalysis';
+    writeCsv(dir, `${sleep}.csv`, CATEGORY_HEADER, [
+      `${sleep},Watch,,,,2025-01-01 22:00:00 +0000,2025-01-02 02:00:00 +0000,asleep`,
+      `${sleep},Phone,,,,2025-01-01 22:00:00 +0000,2025-01-02 02:00:00 +0000,asleep`,
+      `${sleep},Watch,,,,2025-01-01 23:00:00 +0000,2025-01-02 00:00:00 +0000,asleepCore`,
+      `${sleep},Watch,,,,2025-01-02 01:00:00 +0000,2025-01-02 04:00:00 +0000,asleepREM`,
+      `${sleep},Watch,,,,2025-01-02 04:00:00 +0000,2025-01-02 05:00:00 +0000,asleepDeep`,
+      `${sleep},Watch,,,,2025-01-02 05:00:00 +0000,2025-01-02 08:00:00 +0000,awake`,
+      `${sleep},Watch,,,,2025-01-02 10:00:00 +0000,2025-01-02 09:00:00 +0000,asleep`,
+      `${sleep},Watch,,,,2025-01-03 01:00:00 +0000,2025-01-03 01:00:00 +0000,asleep`,
+      `${sleep},Watch,,,,2025-01-03 02:00:00 +0000,,asleep`,
+      `${sleep},Watch,,,,2025-01-03 03:00:00 +0000,2025-01-03 07:00:00 +0000,inBed`
+    ]);
+  });
+  const data = sectionByTitle(result, 'Sleep').data;
+  expect(Number(data.nightsTracked)).toBe(2);
+  expect(data.minimumHours).toBe(1);
+  expect(data.maximumHours).toBe(6);
+  expect(data.averageHours).toBe(3.5);
+  expect(result.summary).toContain('excluded 3 asleep intervals');
+});
+
+test('all invalid asleep intervals are distinguished from missing sleep data', async () => {
+  const result = await customReport(dir => writeCsv(dir, 'HKCategoryTypeIdentifierSleepAnalysis.csv',
+    'startDate,endDate,value', [
+      '2025-01-01 01:00:00 +0000,,asleep',
+      '2025-01-01 02:00:00 +0000,2025-01-01 02:00:00 +0000,asleepDeep',
+      '2025-01-01 03:00:00 +0000,2025-01-01 02:00:00 +0000,asleepCore',
+      '2025-01-01 04:00:00 +0000,,awake'
+    ]));
+  const { data, summary } = sectionByTitle(result, 'Sleep');
+  expect(data.averageHours).toBeNull();
+  expect(data.minimumHours).toBeNull();
+  expect(data.maximumHours).toBeNull();
+  expect(Number(data.nightsTracked)).toBe(0);
+  expect(summary).toContain('Sleep duration unavailable');
+  expect(summary).toContain('excluded 3 asleep intervals');
+});
+
+function quantities(dir: string, metric: string, rows: string[]): void {
+  const type = `HKQuantityTypeIdentifier${metric}`;
+  writeCsv(dir, `${type}.csv`, 'type,sourceName,startDate,endDate,unit,value',
+    rows.map(row => `${type},${row}`));
+}
+
+describe('report quantity totals', () => {
+  test('withholds both days of a step overlap but keeps adjacent intervals and a point', async () => {
+    const result = await customReport(dir => quantities(dir, 'StepCount', [
+      'Watch,2025-01-01 23:00:00 +0000,2025-01-02 01:00:00 +0000,count,800',
+      'Phone,2025-01-02 00:30:00 +0000,2025-01-02 02:00:00 +0000,count,700',
+      'Phone,2025-01-03 01:00:00 +0000,2025-01-03 02:00:00 +0000,count,100',
+      'Watch,2025-01-03 02:00:00 +0000,2025-01-03 03:00:00 +0000,count,200',
+      'Phone,2025-01-03 03:00:00 +0000,2025-01-03 03:00:00 +0000,count,50'
+    ]));
+    const { data, summary } = sectionByTitle(result, 'Activity');
+    expect(data.totalSteps).toBeNull();
+    expect(data.averageDailySteps).toBe(350);
+    expect(Number(data.activeDays)).toBe(1);
+    expect(summary).toContain('excluded 2 days');
+    expect(result.summary).toContain('overlapping observations');
+  });
+
+  test('does not guess totals from duplicate points, incompatible units or missing ends', async () => {
+    const result = await customReport(dir => quantities(dir, 'StepCount', [
+      'Watch,2025-01-01 01:00:00 +0000,2025-01-01 01:00:00 +0000,count,100',
+      'Watch,2025-01-01 01:00:00 +0000,2025-01-01 01:00:00 +0000,count,100',
+      'Watch,2025-01-02 01:00:00 +0000,2025-01-02 02:00:00 +0000,count,200',
+      'Watch,2025-01-02 02:00:00 +0000,2025-01-02 03:00:00 +0000,km,1',
+      'Watch,2025-01-03 01:00:00 +0000,,count,300'
+    ]));
+    const { data, summary } = sectionByTitle(result, 'Activity');
+    expect(data.totalSteps).toBeNull();
+    expect(data.averageDailySteps).toBeNull();
+    expect(summary).toContain('overlapping');
+    expect(summary).toContain('units');
+    expect(summary).not.toContain('0 steps');
+  });
+
+  test('converts energy before summing, excludes overlap per metric and pairs by date', async () => {
+    const result = await customReport(dir => {
+      quantities(dir, 'ActiveEnergyBurned', [
+        'Watch,2025-01-01 01:00:00 +0000,2025-01-01 02:00:00 +0000,kcal,50',
+        'Phone,2025-01-01 02:00:00 +0000,2025-01-01 03:00:00 +0000,kJ,418.4',
+        'Watch,2025-01-02 01:00:00 +0000,2025-01-02 03:00:00 +0000,kcal,300',
+        'Phone,2025-01-02 02:00:00 +0000,2025-01-02 03:00:00 +0000,kcal,250',
+        'Watch,2025-01-03 03:00:00 +0000,2025-01-03 03:00:00 +0000,kcal,0'
+      ]);
+      quantities(dir, 'BasalEnergyBurned', [
+        'Watch,2025-01-01 01:00:00 +0000,2025-01-01 02:00:00 +0000,Cal,1000',
+        'Watch,2025-01-01 02:00:00 +0000,2025-01-01 03:00:00 +0000,cal,50000',
+        'Watch,2025-01-02 01:00:00 +0000,2025-01-02 03:00:00 +0000,J,627600'
+      ]);
+    });
+    const { data, summary } = sectionByTitle(result, 'Calories');
+    expect(data.averageActiveCalories).toBe(75); // 150 and a genuine zero
+    expect(data.averageBasalCalories).toBe(600); // 1050 and 150
+    expect(data.averageTotalCalories).toBe(1200); // only day 1 has both
+    expect(summary).toContain('overlapping');
+    expect(summary).toContain('combined 1200 kcal/day');
+  });
+
+  test('does not turn missing energy into zero or report a partial daily value', async () => {
+    const result = await customReport(dir => quantities(dir, 'ActiveEnergyBurned', [
+      'Watch,2025-01-01 01:00:00 +0000,2025-01-01 02:00:00 +0000,kcal,50',
+      'Watch,2025-01-01 02:00:00 +0000,2025-01-01 03:00:00 +0000,W,100',
+      'Watch,2025-01-02 01:00:00 +0000,2025-01-02 02:00:00 +0000,,150',
+      'Watch,2025-01-03 01:00:00 +0000,2025-01-03 02:00:00 +0000,Cal,300'
+    ]));
+    const { data, summary } = sectionByTitle(result, 'Calories');
+    expect(data.averageActiveCalories).toBe(300);
+    expect(data.averageBasalCalories).toBeNull();
+    expect(data.averageTotalCalories).toBeNull();
+    expect(summary).toContain('combined unavailable');
+    expect(summary).toContain('units');
+  });
+
+  test('discloses equal weighting of heart rate samples, including possible duplicates', async () => {
+    const result = await customReport(dir => quantities(dir, 'HeartRate', [
+      'Watch,2025-01-01 01:00:00 +0000,2025-01-01 01:00:00 +0000,bpm,120',
+      'Watch,2025-01-01 01:00:00 +0000,2025-01-01 01:00:00 +0000,bpm,120',
+      'Watch,2025-01-01 02:00:00 +0000,2025-01-01 02:00:00 +0000,bpm,60'
+    ]));
+    const { data, summary } = sectionByTitle(result, 'Heart Rate');
+    expect(data.average).toBe(100);
+    expect(Number(data.totalReadings)).toBe(3);
+    expect(summary).toContain('equally');
+    expect(result.summary).toContain('possible duplicates');
+  });
+
+  test('excludes negative measurements but includes reported zeroes', async () => {
+    const result = await customReport(dir => {
+      for (const [metric, unit] of [['StepCount', 'count'], ['ActiveEnergyBurned', 'kcal'], ['HeartRate', 'bpm']]) {
+        quantities(dir, metric, [
+          `Watch,2025-01-01 01:00:00 +0000,2025-01-01 02:00:00 +0000,${unit},-100`,
+          `Watch,2025-01-02 01:00:00 +0000,2025-01-02 02:00:00 +0000,${unit},0`
+        ]);
+      }
+    });
+    const steps = sectionByTitle(result, 'Activity');
+    expect(steps.data.averageDailySteps).toBe(0);
+    expect(steps.data.totalSteps).toBeNull();
+    expect(steps.summary).toContain('excluded 1 day');
+    const energy = sectionByTitle(result, 'Calories');
+    expect(energy.data.averageActiveCalories).toBe(0);
+    expect(energy.summary).toContain('excluded daily values: 1 active');
+    const heart = sectionByTitle(result, 'Heart Rate');
+    expect(heart.data.average).toBe(0);
+    expect(heart.summary).toContain('excluded 1 reading');
+  });
+
+  test('does not check overlaps with rows starting before the selected range', async () => {
+    const result = await customReport(dir => quantities(dir, 'StepCount', [
+      'Watch,2024-12-31 23:30:00 +0000,2025-01-01 00:30:00 +0000,count,800',
+      'Phone,2025-01-01 00:01:00 +0000,2025-01-01 00:15:00 +0000,count,300'
+    ]));
+    expect(sectionByTitle(result, 'Activity').data.totalSteps).toBe(300);
+  });
+
+  test('normalizes heart rate and counts only supported readings and their days', async () => {
+    const result = await customReport(dir => quantities(dir, 'HeartRate', [
+      'Watch,2025-01-01 01:00:00 +0000,2025-01-01 01:00:00 +0000,count/min,60',
+      'Watch,2025-01-01 02:00:00 +0000,2025-01-01 02:00:00 +0000,count/s,1.5',
+      'Watch,2025-01-01 03:00:00 +0000,2025-01-01 03:00:00 +0000,bpm,75',
+      'Watch,2025-01-02 01:00:00 +0000,2025-01-02 01:00:00 +0000,count,150',
+      'Watch,2025-01-02 02:00:00 +0000,2025-01-02 02:00:00 +0000,,200',
+      'Watch,2025-01-02 03:00:00 +0000,2025-01-02 03:00:00 +0000,bpm,unknown'
+    ]));
+    const { data, summary } = sectionByTitle(result, 'Heart Rate');
+    expect(data.average).toBe(75);
+    expect(data.minimum).toBe(60);
+    expect(data.maximum).toBe(90);
+    expect(Number(data.daysWithData)).toBe(1);
+    expect(Number(data.totalReadings)).toBe(3);
+    expect(summary).toContain('excluded 3 readings');
+  });
+
+  test('does not assume bpm without a unit column', async () => {
+    const result = await customReport(dir => writeCsv(dir, 'HKQuantityTypeIdentifierHeartRate.csv',
+      'startDate,value', ['2025-01-01 01:00:00 +0000,60']));
+    const { data, summary } = sectionByTitle(result, 'Heart Rate');
+    expect(data.average).toBeNull();
+    expect(summary).toContain('unavailable');
+    expect(summary).not.toContain('bpm');
+  });
+});
+
+describe('report workout totals', () => {
+  test('adds adjacent workouts after converting inline and explicit energy units', async () => {
+    const result = await customReport(dir => {
+      writeCsv(dir, 'HKWorkoutActivityTypeRunning.csv', WORKOUT_HEADER, [
+        'Running,Watch,1,2025-01-01 01:00:00 +0000,2025-01-01 02:00:00 +0000,60,50 Cal,1',
+        'Running,Watch,1,2025-01-01 02:00:00 +0000,2025-01-01 03:00:00 +0000,60,418.4 kJ,1'
+      ]);
+      writeCsv(dir, 'HKWorkoutActivityTypeCycling.csv', `${WORKOUT_HEADER},totalEnergyBurnedUnit`, [
+        'Cycling,Watch,1,2025-01-01 03:00:00 +0000,2025-01-01 04:00:00 +0000,60,150,1,kcal'
+      ]);
+    });
+    const { data } = sectionByTitle(result, 'Workouts');
+    expect(Number(data.totalWorkouts)).toBe(3);
+    expect(Number(data.workoutTypes)).toBe(2);
+    expect(data.totalHours).toBe(3);
+    expect(data.totalCalories).toBe(300);
+    expect(data.distinctHours).toBeUndefined();
+  });
+
+  test('distinguishes recorded and distinct time even when all overlapping units are known', async () => {
+    const result = await customReport(dir => writeCsv(dir, 'HKWorkoutActivityType.csv', WORKOUT_HEADER, [
+      'Running,Watch,1,2025-01-01 01:00:00 +0000,2025-01-01 05:00:00 +0000,1,150 kcal,1',
+      'Running,Phone,1,2025-01-01 02:00:00 +0000,2025-01-01 03:00:00 +0000,1,50 kcal,1',
+      'Running,Phone,1,2025-01-01 04:00:00 +0000,2025-01-01 06:00:00 +0000,1,100 kcal,1'
+    ]));
+    const { data, summary } = sectionByTitle(result, 'Workouts');
+    expect(data.totalHours).toBe(7);
+    expect(data.distinctHours).toBe(5);
+    expect(data.totalCalories).toBeNull();
+    expect(summary).toContain('recorded hours');
+    expect(summary).toContain('calories withheld');
+  });
+
+  test.each(['-100 kcal,1,', '400,1,', '400 W,1,', '400 kcal,1,kJ', '400 kcal extra,1,', ',1,kcal'])(
+    'does not sum partial or ambiguous workout energy: %s', async fields => {
+      const result = await customReport(dir => writeCsv(dir, 'HKWorkoutActivityType.csv',
+        `${WORKOUT_HEADER},totalEnergyBurnedUnit`, [
+          'Walking,Phone,1,2025-01-01 01:00:00 +0000,2025-01-01 02:00:00 +0000,1,100,1,kcal',
+          `Running,Watch,1,2025-01-01 02:00:00 +0000,2025-01-01 03:00:00 +0000,1,${fields}`
+        ]));
+      const { data, summary } = sectionByTitle(result, 'Workouts');
+      expect(data.totalHours).toBe(2);
+      expect(data.totalCalories).toBeNull();
+      expect(summary).toContain('units');
+    }
+  );
 });
