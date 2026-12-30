@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { version } from '../../package.json';
 import { writeCsv } from '../test-helpers/csv-fixtures';
 
 type JsonRpcValue = string | number | boolean | null | JsonRpcObject | JsonRpcValue[];
@@ -25,10 +26,13 @@ interface JsonRpcResponse {
 let buildDir: string;
 let dataDir: string;
 let serverPath: string;
+let nodePath: string;
 
 beforeAll(() => {
   buildDir = mkdtempSync(join(process.cwd(), 'node_modules', '.health-query-stdio-build-'));
   dataDir = mkdtempSync(join(process.cwd(), 'node_modules', '.health-query-stdio-data-'));
+  // Version manager shims may need the parent's HOME to select the real Node binary.
+  nodePath = execFileSync('node', ['-p', 'process.execPath'], { encoding: 'utf8' }).trim();
   execFileSync(
     'bun',
     [
@@ -53,10 +57,35 @@ afterAll(() => {
   rmSync(dataDir, { recursive: true, force: true });
 });
 
-function protocolSession(child: ChildProcessWithoutNullStreams) {
+interface ServerOptions {
+  directory?: string;
+  cwd?: string;
+  timezone?: string;
+}
+
+function startServer({ directory, cwd = buildDir, timezone = 'UTC' }: ServerOptions) {
+  // No CLI arguments or inherited health configuration, even on a developer's machine.
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: cwd, TZ: timezone, MAX_MEMORY_MB: '512' };
+  if (directory) env.HEALTH_DATA_DIR = directory;
+  const child = spawn(nodePath, [serverPath], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let nextId = 1;
   const stdoutLines: string[] = [];
-  const waiters = new Map<number, (response: JsonRpcResponse) => void>();
+  const waiters = new Map<number, (response: JsonRpcResponse | Error) => void>();
   let buffer = '';
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk: string) => {
+    stderr = (stderr + chunk).slice(-2048);
+  });
+  const failPending = (error: Error) => {
+    for (const waiter of waiters.values()) waiter(error);
+    waiters.clear();
+  };
+  child.on('error', failPending);
+  child.stdin.on('error', failPending);
+  child.on('close', (code, signal) => {
+    failPending(new Error(`MCP server exited (${signal ?? code}) before responding. ${stderr}`));
+  });
 
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk: string) => {
@@ -87,35 +116,71 @@ function protocolSession(child: ChildProcessWithoutNullStreams) {
     child.stdin.write(`${JSON.stringify(message)}\n`);
   };
 
-  const request = (id: number, method: string, params: JsonRpcObject): Promise<JsonRpcResponse> => {
-    send({ jsonrpc: '2.0', id, method, params });
+  const request = (method: string, params: JsonRpcObject = {}): Promise<JsonRpcResponse> => {
+    const id = nextId++;
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         waiters.delete(id);
-        reject(new Error(`Timed out waiting for JSON-RPC response ${id}`));
+        reject(new Error(`Timed out waiting for ${method} response ${id}. ${stderr}`));
       }, 5_000);
       waiters.set(id, (response) => {
         clearTimeout(timeout);
-        resolve(response);
+        if (response instanceof Error) reject(response);
+        else resolve(response);
       });
+      send({ jsonrpc: '2.0', id, method, params });
     });
   };
 
-  const finish = () => {
+  const close = async () => {
+    await stopChild(child);
     if (buffer.length > 0) stdoutLines.push(buffer);
+    for (const line of stdoutLines) {
+      // SAFETY: parsing and checking the protocol version is the assertion under test.
+      const record = JSON.parse(line) as JsonRpcResponse;
+      expect(record.jsonrpc).toBe('2.0');
+    }
   };
 
   const initialize = async () => {
-    const initialized = await request(1, 'initialize', {
+    const initialized = await request('initialize', {
       protocolVersion: '2025-06-18',
       capabilities: {},
       clientInfo: { name: 'health-query-stdio-test', version: '1.0.0' }
     });
     expect(initialized.error).toBeUndefined();
+    expect(initialized.result).toMatchObject({
+      protocolVersion: '2025-06-18',
+      serverInfo: { name: 'apple-health-mcp', version },
+      capabilities: { tools: {}, resources: {}, prompts: {} }
+    });
     send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
   };
 
-  return { stdoutLines, initialize, request, finish };
+  const callJson = async (name: string, args: JsonRpcObject = {}) =>
+    JSON.parse(toolText(await request('tools/call', { name, arguments: args })));
+
+  const readResource = async (uri: string) => {
+    const response = await request('resources/read', { uri });
+    expect(response.error).toBeUndefined();
+    // SAFETY: check the returned resource and parse its text as JSON.
+    const result = response.result as { contents: Array<{ text: string }> };
+    expect(result.contents).toHaveLength(1);
+    expect(result.contents[0]).toMatchObject({ uri, mimeType: 'application/json' });
+    return JSON.parse(result.contents[0].text);
+  };
+
+  return { stdoutLines, initialize, request, callJson, readResource, close };
+}
+
+function toolText(response: JsonRpcResponse): string {
+  expect(response.error).toBeUndefined();
+  // SAFETY: verify the single MCP text block before reading it.
+  const result = response.result as { isError?: boolean; content: Array<{ type: string; text: string }> };
+  expect(result.isError).not.toBe(true);
+  expect(result.content).toHaveLength(1);
+  expect(result.content[0].type).toBe('text');
+  return result.content[0].text;
 }
 
 async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
@@ -132,19 +197,184 @@ async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
   }
 }
 
-describe('built MCP stdio query guardrails', () => {
+async function expectTools(session: ReturnType<typeof startServer>) {
+  const listing = await session.request('tools/list');
+  expect(listing.error).toBeUndefined();
+  // SAFETY: check the public input schema for each named tool below.
+  const { tools } = listing.result as { tools: JsonRpcObject[] };
+  expect(tools.find(tool => tool.name === 'health_schema')).toMatchObject({
+    inputSchema: { type: 'object', additionalProperties: false }
+  });
+  expect(tools.find(tool => tool.name === 'health_query')).toMatchObject({
+    inputSchema: {
+      required: ['query'],
+      properties: {
+        query: { type: 'string' },
+        format: { enum: expect.arrayContaining(['json', 'csv', 'summary']) }
+      }
+    }
+  });
+  expect(tools.find(tool => tool.name === 'health_report')).toMatchObject({
+    inputSchema: {
+      required: ['report_type'],
+      properties: {
+        report_type: { enum: expect.arrayContaining(['weekly', 'monthly', 'custom']) },
+        start_date: { type: 'string', format: 'date' },
+        end_date: { type: 'string', format: 'date' },
+        include_metrics: { type: 'array', items: { type: 'string' } },
+        include_coverage: { type: 'boolean', default: false }
+      }
+    }
+  });
+}
+
+describe('built MCP stdio', () => {
+  test('without HEALTH_DATA_DIR, tools remain discoverable but a CSV in the cwd is not connected', async () => {
+    const cwd = mkdtempSync(join(dataDir, 'unconfigured-'));
+    writeCsv(cwd, 'HKQuantityTypeIdentifierStepCount.csv', 'startDate,unit,value', [
+      '2025-01-01 12:00:00 +0000,count,999'
+    ]);
+    const session = startServer({ cwd });
+    try {
+      await session.initialize();
+      await expectTools(session);
+      expect(await session.readResource('health://tables')).toMatchObject({ totalTables: 0, tables: [] });
+      expect(await session.callJson('health_schema')).toMatchObject({
+        error: expect.any(String), suggestion: expect.stringContaining('HEALTH_DATA_DIR')
+      });
+      const missing = await session.request('tools/call', {
+        name: 'health_query', arguments: { query: 'SELECT value FROM HKQuantityTypeIdentifierStepCount' }
+      });
+      expect(missing.error?.message).toMatch(/StepCount.*does not exist/i);
+    } finally {
+      await session.close();
+    }
+  }, 20_000);
+
+  test('lists JSON resources and resolves the advertised prompt arguments', async () => {
+    const session = startServer({ directory: mkdtempSync(join(dataDir, 'discovery-')) });
+    try {
+      await session.initialize();
+      const resources = await session.request('resources/list');
+      for (const uri of ['health://schema', 'health://tables']) {
+        expect(resources.result).toMatchObject({
+          resources: expect.arrayContaining([expect.objectContaining({ uri, mimeType: 'application/json' })])
+        });
+      }
+      const prompts = await session.request('prompts/list');
+      for (const [name, argument, value] of [
+        ['weekly_summary', 'start_date', '2025-01-06'],
+        ['sleep_analysis', 'days', '23'],
+        ['workout_progress', 'days', '47']
+      ]) {
+        expect(prompts.result).toMatchObject({
+          prompts: expect.arrayContaining([expect.objectContaining({
+            name, arguments: [expect.objectContaining({ name: argument, required: false })]
+          })])
+        });
+        const prompt = await session.request('prompts/get', { name, arguments: { [argument]: value } });
+        expect(prompt.result).toMatchObject({
+          messages: [{ role: 'user', content: { type: 'text', text: expect.stringContaining(value) } }]
+        });
+      }
+    } finally {
+      await session.close();
+    }
+  }, 20_000);
+
+  test('discovers dated CSVs, loads only queried tables and exposes normalized data and samples', async () => {
+    const directory = mkdtempSync(join(dataDir, 'export-'));
+    const steps = 'hkquantitytypeidentifierstepcount';
+    const sleep = 'hkcategorytypeidentifiersleepanalysis';
+    const stage = 'HKCategoryValueSleepAnalysisAsleepCore';
+    writeCsv(directory, 'HKQuantityTypeIdentifierStepCount_2025-01-02.csv', 'sourceName,startDate,unit,value', [
+      'Watch,2025-01-01 12:00:00 +0000,count,350',
+      'Phone,2010-01-01 11:00:00 +0000,count,120'
+    ]);
+    writeCsv(directory, 'HKCategoryTypeIdentifierSleepAnalysis.csv', 'startDate,endDate,value', [
+      `2025-01-01 22:00:00 +0000,2025-01-02 05:30:00 +0000,${stage}`
+    ]);
+    const session = startServer({ directory });
+    try {
+      await session.initialize();
+      // Rejected requests must not materialize any rows, even on the first call.
+      const invalid = await session.request('tools/call', {
+        name: 'health_query', arguments: { query: `SELECT * FROM ${steps}`, format: 'xml' }
+      });
+      expect(invalid.error?.code).toBe(-32602);
+      const multiple = await session.request('tools/call', {
+        name: 'health_query', arguments: { query: `SELECT * FROM ${steps}; SELECT 1` }
+      });
+      expect(multiple.error?.message).toContain('Only one DuckDB SELECT-family statement');
+
+      const expectTables = async (stepRows: number | null) => {
+        const catalog = await session.readResource('health://tables');
+        expect(catalog.totalTables).toBe(2);
+        expect(catalog.tables).toHaveLength(2);
+        expect(catalog.tables).toEqual(expect.arrayContaining([
+          expect.objectContaining({ name: sleep, loaded: false, rowCount: null }),
+          expect.objectContaining({ name: steps, loaded: stepRows !== null, rowCount: stepRows })
+        ]));
+      };
+      await expectTables(null);
+      expect(await session.callJson('health_query', {
+        query: `SELECT sourceName, unit, value FROM ${steps} ORDER BY startDate`
+      })).toMatchObject({
+        columns: ['sourceName', 'unit', 'value'], rowCount: 2,
+        rows: [['Phone', 'count', 120], ['Watch', 'count', 350]]
+      });
+      await expectTables(2);
+
+      const tool = await session.callJson('health_schema');
+      const resource = await session.readResource('health://schema');
+      for (const schema of [tool, resource]) {
+        expect(schema.availableTables).toEqual(expect.arrayContaining([steps, sleep]));
+        expect(schema.tableDetails[steps]).toMatchObject({
+          primaryUnit: 'count',
+          columns: expect.arrayContaining([expect.objectContaining({ name: 'value', type: 'DOUBLE' })]),
+          sampleRows: expect.arrayContaining([expect.objectContaining({ sourceName: 'Watch', value: 350 })])
+        });
+        expect(schema.tableDetails[sleep].sampleRows).toMatchObject([{ value: null, valueText: stage }]);
+      }
+      expect(await session.callJson('health_query', {
+        query: `SELECT value, valueText, DATE_DIFF('minute', startDate, endDate) AS minutes FROM ${sleep}`
+      })).toMatchObject({ columns: ['value', 'valueText', 'minutes'], rows: [[null, stage, '450']] });
+    } finally {
+      await session.close();
+    }
+  }, 20_000);
+
+  test('custom reports use timestamps and explicit energy units across workout files', async () => {
+    const directory = mkdtempSync(join(dataDir, 'workouts-'));
+    const header = 'startDate,endDate,duration,totalEnergyBurned';
+    writeCsv(directory, 'HKWorkoutActivityTypeRunning.csv', header, [
+      '2025-01-01 08:00:00 +0000,2025-01-01 08:30:00 +0000,999,200 kcal'
+    ]);
+    writeCsv(directory, 'HKWorkoutActivityTypeCycling.csv', header, [
+      '2025-01-02 10:00:00 +0000,2025-01-02 11:00:00 +0000,999,418.4 kJ',
+      '2025-01-03 10:00:00 +0000,2025-01-03 11:00:00 +0000,999,50 kcal'
+    ]);
+    const session = startServer({ directory });
+    try {
+      await session.initialize();
+      const report = await session.callJson('health_report', {
+        report_type: 'custom', start_date: '2025-01-01', end_date: '2025-01-02', include_metrics: ['workouts']
+      });
+      expect(report.period).toMatchObject({ start: '2025-01-01', end: '2025-01-02', days: 2 });
+      expect(report.sections).toMatchObject([{
+        title: 'Workouts', data: { totalWorkouts: '2', totalHours: 1.5, totalCalories: 300 }
+      }]);
+      const schema = await session.callJson('health_schema');
+      expect(schema.commonPatterns.workouts).toEqual(expect.arrayContaining([
+        'hkworkoutactivitytyperunning', 'hkworkoutactivitytypecycling'
+      ]));
+    } finally {
+      await session.close();
+    }
+  }, 20_000);
+
   test('rejects stdout logging and keeps the following query on the JSON-RPC stream', async () => {
-    const child = spawn('node', [serverPath], {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        HEALTH_DATA_DIR: dataDir,
-        MAX_MEMORY_MB: '512'
-      },
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    child.stderr.resume();
-    const session = protocolSession(child);
+    const session = startServer({ directory: dataDir });
     const marker = 'health-query-native-stdout-marker';
     let logging: JsonRpcResponse | undefined;
     let serializedSql: JsonRpcResponse | undefined;
@@ -153,25 +383,24 @@ describe('built MCP stdio query guardrails', () => {
     try {
       await session.initialize();
 
-      logging = await session.request(2, 'tools/call', {
+      logging = await session.request('tools/call', {
         name: 'health_query',
         arguments: {
           query: "SELECT * FROM enable_logging(storage := 'stdout')"
         }
       });
-      serializedSql = await session.request(3, 'tools/call', {
+      serializedSql = await session.request('tools/call', {
         name: 'health_query',
         arguments: {
           query: "SELECT * FROM json_execute_serialized_sql('{}')"
         }
       });
-      benign = await session.request(4, 'tools/call', {
+      benign = await session.request('tools/call', {
         name: 'health_query',
         arguments: { query: `SELECT 1 /* ${marker} */` }
       });
     } finally {
-      await stopChild(child);
-      session.finish();
+      await session.close();
     }
 
     expect(logging).toBeDefined();
@@ -184,10 +413,6 @@ describe('built MCP stdio query guardrails', () => {
     expect(benign!.error).toBeUndefined();
 
     for (const line of session.stdoutLines) {
-      // SAFETY: successful parsing is the assertion under test; the response
-      // shape is then checked through its required jsonrpc field.
-      const record = JSON.parse(line) as JsonRpcResponse;
-      expect(record.jsonrpc).toBe('2.0');
       expect(line).not.toContain(marker);
       expect(line.toLowerCase()).not.toContain('querylog');
     }
@@ -204,24 +429,13 @@ describe('built MCP stdio query guardrails', () => {
         `${stamp},${stamp},${value}`
       ]);
     }
-    const child = spawn('node', [serverPath], {
-      env: { ...process.env, TZ: 'Europe/Berlin', HEALTH_DATA_DIR: reportDir, MAX_MEMORY_MB: '512' },
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    child.stderr.resume();
-    const session = protocolSession(child);
+    const session = startServer({ directory: reportDir, timezone: 'Europe/Berlin' });
     try {
       await session.initialize();
-      const listing = await session.request(2, 'tools/list', {});
-      // SAFETY: the server returns a list of tool descriptions; check the report schema below.
-      const { tools } = listing.result as { tools: JsonRpcObject[] };
-      expect(tools.find(tool => tool.name === 'health_report')).toMatchObject({
-        inputSchema: { properties: { include_coverage: { type: 'boolean', default: false } } }
-      });
+      await expectTools(session);
 
       const args = { report_type: 'custom', start_date: '2025-01-01', end_date: '2025-01-01' };
-      let id = 3;
-      const call = (options: JsonRpcObject) => session.request(id++, 'tools/call', {
+      const call = (options: JsonRpcObject) => session.request('tools/call', {
         name: 'health_report', arguments: { ...args, ...options }
       });
       for (const invalid of ['true', 1, null]) {
@@ -237,18 +451,15 @@ describe('built MCP stdio query guardrails', () => {
         const rejected = await call({ ...dates, include_coverage: true });
         expect(rejected.error?.code).toBe(-32602);
       }
-      const report = async (options: JsonRpcObject) => {
-        const response = await call(options);
-        expect(response.error).toBeUndefined();
-        // SAFETY: verify the MCP text content before parsing the report.
-        const result = response.result as { content: Array<{ type: string; text: string }> };
-        expect(result.content[0].type).toBe('text');
-        return JSON.parse(result.content[0].text);
-      };
+      const report = async (options: JsonRpcObject) => JSON.parse(toolText(await call(options)));
       const original = await report({});
+      const section = (title: string) => original.sections.find((item: JsonRpcObject) => item.title === title);
+      expect(section('Heart Rate').data).toMatchObject({ average: 70 });
+      expect(section('Activity').data).toMatchObject({ totalSteps: 0 });
+      expect(section('Calories').data).toMatchObject({ averageTotalCalories: 150 });
       const extended = await report({ include_coverage: true });
       const disabled = await report({ include_coverage: false });
-      for (const section of original.sections) expect(section).not.toHaveProperty('coverage');
+      for (const item of original.sections) expect(item).not.toHaveProperty('coverage');
       expect(disabled.sections).toEqual(original.sections);
       expect(extended.summary).toBe(original.summary);
       const day = { daysWithRows: 1, daysUsed: 1, daysExcluded: 0, daysWithoutRows: 0 };
@@ -260,45 +471,36 @@ describe('built MCP stdio query guardrails', () => {
         { ...original.sections[4], coverage: { active: day, basal: day, pairedDays: 1 } }
       ]);
     } finally {
-      await stopChild(child);
+      await session.close();
     }
   }, 20_000);
 
   test('concurrent cold requests can both read StepCount', async () => {
-    writeCsv(dataDir, 'HKQuantityTypeIdentifierStepCount.csv', 'startDate,unit,value', [
+    const directory = mkdtempSync(join(dataDir, 'concurrent-'));
+    writeCsv(directory, 'HKQuantityTypeIdentifierStepCount.csv', 'startDate,unit,value', [
       '2020-01-01 12:00:00 +0000,count,1200'
     ]);
-    const child = spawn('node', [serverPath], {
-      env: { ...process.env, HEALTH_DATA_DIR: dataDir, MAX_MEMORY_MB: '512' },
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    child.stderr.resume();
-    const session = protocolSession(child);
+    const session = startServer({ directory });
     try {
       await session.initialize();
 
-      const responses = await Promise.all([2, 3].map(id => session.request(id, 'tools/call', {
+      const query = () => session.request('tools/call', {
         name: 'health_query',
         arguments: { query: 'SELECT value FROM HKQuantityTypeIdentifierStepCount', format: 'csv' }
-      })));
+      });
+      const responses = await Promise.all([query(), query()]);
       for (const response of responses) {
         expect(response.error).toBeUndefined();
         expect(response.result).toMatchObject({ content: [{ type: 'text', text: 'value\n1200' }] });
       }
     } finally {
-      await stopChild(child);
+      await session.close();
     }
   }, 20_000);
 
   for (const timezone of ['UTC', 'America/New_York']) {
     test(`returns CSV text and consistent dates in ${timezone}`, async () => {
-      const child = spawn('node', [serverPath], {
-        cwd: process.cwd(),
-        env: { ...process.env, TZ: timezone, HEALTH_DATA_DIR: dataDir, MAX_MEMORY_MB: '512' },
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-      child.stderr.resume();
-      const session = protocolSession(child);
+      const session = startServer({ directory: dataDir, timezone });
       try {
         await session.initialize();
 
@@ -306,24 +508,18 @@ describe('built MCP stdio query guardrails', () => {
           DATE '2026-07-27' AS day, 'say "hi",' || chr(10) || 'next' AS label,
           42::BIGINT AS count, NULL AS missing`;
         const texts: Record<string, string> = {};
-        let id = 2;
         for (const format of ['csv', 'json', 'summary']) {
-          const response = await session.request(id++, 'tools/call', {
+          const response = await session.request('tools/call', {
             name: 'health_query', arguments: { query, format }
           });
-          expect(response.error).toBeUndefined();
-          // SAFETY: assert the MCP text content shape before reading it.
-          const result = response.result as { content: Array<{ type: string; text: string }> };
-          expect(result.content).toHaveLength(1);
-          expect(result.content[0].type).toBe('text');
-          texts[format] = result.content[0].text;
+          texts[format] = toolText(response);
         }
         expect(texts.csv).toBe('sample,day,label,count,missing\n2026-07-27T00:30:00.123Z,2026-07-27T00:00:00.000Z,"say ""hi"",\nnext",42,');
         const rows = [['2026-07-27T00:30:00.123Z', '2026-07-27T00:00:00.000Z', 'say "hi",\nnext', '42', null]];
         expect(JSON.parse(texts.json).rows).toEqual(rows);
         expect(JSON.parse(texts.summary).sampleRows).toEqual(rows);
       } finally {
-        await stopChild(child);
+        await session.close();
       }
     }, 20_000);
   }
