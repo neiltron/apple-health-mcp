@@ -61,11 +61,12 @@ interface ServerOptions {
   directory?: string;
   cwd?: string;
   timezone?: string;
+  memory?: string;
 }
 
-function startServer({ directory, cwd = buildDir, timezone = 'UTC' }: ServerOptions) {
+function startServer({ directory, cwd = buildDir, timezone = 'UTC', memory = '512' }: ServerOptions) {
   // No CLI arguments or inherited health configuration, even on a developer's machine.
-  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: cwd, TZ: timezone, MAX_MEMORY_MB: '512' };
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: cwd, TZ: timezone, MAX_MEMORY_MB: memory };
   if (directory) env.HEALTH_DATA_DIR = directory;
   const child = spawn(nodePath, [serverPath], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
   let nextId = 1;
@@ -170,7 +171,8 @@ function startServer({ directory, cwd = buildDir, timezone = 'UTC' }: ServerOpti
     return JSON.parse(result.contents[0].text);
   };
 
-  return { stdoutLines, initialize, request, callJson, readResource, close };
+  const waitForExit = () => once(child, 'close', { signal: AbortSignal.timeout(5_000) });
+  return { stdoutLines, initialize, request, callJson, readResource, close, child, waitForExit };
 }
 
 function toolText(response: JsonRpcResponse): string {
@@ -229,6 +231,53 @@ async function expectTools(session: ReturnType<typeof startServer>) {
 }
 
 describe('built MCP stdio', () => {
+  test('EOF drains accepted requests and exits without a signal', async () => {
+    const directory = mkdtempSync(join(dataDir, 'eof-'));
+    writeCsv(directory, 'HKQuantityTypeIdentifierStepCount.csv', 'startDate,unit,value', [
+      '2025-01-01 12:00:00 +0000,count,350'
+    ]);
+    const session = startServer({ directory });
+    try {
+      await session.initialize();
+      const finished = Promise.all([
+        session.waitForExit(),
+        session.callJson('health_query', { query: 'SELECT value FROM HKQuantityTypeIdentifierStepCount' }),
+        session.request('tools/call', { name: 'health_query', arguments: { query: 'SELECT * FROM nonexistent' } })
+      ]);
+      session.child.stdin.end();
+      const [exit, result, rejected] = await finished;
+      expect(exit).toEqual([0, null]);
+      expect(result.rows).toEqual([[350]]);
+      expect(rejected.error?.message).toContain('does not exist');
+    } finally {
+      await session.close();
+    }
+  }, 20_000);
+
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    test(`${signal} exits cleanly with stdin still open`, async () => {
+      const session = startServer({});
+      try {
+        await session.initialize();
+        const exit = session.waitForExit();
+        session.child.kill(signal);
+        expect(await exit).toEqual([0, null]);
+      } finally {
+        await session.close();
+      }
+    }, 20_000);
+  }
+
+  test('database initialization failure exits nonzero without protocol output', async () => {
+    const session = startServer({ memory: 'invalid' });
+    try {
+      expect(await session.waitForExit()).toEqual([1, null]);
+      expect(session.stdoutLines).toEqual([]);
+    } finally {
+      await session.close();
+    }
+  }, 20_000);
+
   test('without HEALTH_DATA_DIR, tools remain discoverable but a CSV in the cwd is not connected', async () => {
     const cwd = mkdtempSync(join(dataDir, 'unconfigured-'));
     writeCsv(cwd, 'HKQuantityTypeIdentifierStepCount.csv', 'startDate,unit,value', [

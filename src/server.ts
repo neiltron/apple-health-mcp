@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { setImmediate } from "node:timers/promises";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
@@ -19,6 +20,7 @@ import { HealthDataDB } from "./db/database.js";
 import { FileCatalog, readTablesResource } from "./db/catalog.js";
 import { TableLoader } from "./db/loader.js";
 import { defaultRegistry } from "./importers/index.js";
+import { PendingWork } from "./core/pending-work.js";
 import { QueryCache } from "./core/cache.js";
 import { MemoryManager } from "./core/memory.js";
 import { HealthQueryTool } from "./tools/health-query.js";
@@ -102,6 +104,7 @@ const memoryManager = new MemoryManager(db, catalog, loader, MAX_MEMORY_MB);
 // Initialize tools
 const queryTool = new HealthQueryTool(db, cache, loader);
 const reportTool = new HealthReportTool(db, cache, catalog, loader);
+const operations = new PendingWork();
 const schemaTool = new HealthSchemaTool(db, catalog, loader);
 
 // Create MCP server
@@ -191,7 +194,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
         contents: [{
           uri,
           mimeType: "application/json",
-          text: JSON.stringify(await schemaTool.execute(), jsonReplacer, 2)
+          text: JSON.stringify(await operations.track(schemaTool.execute()), jsonReplacer, 2)
         }]
       };
 
@@ -200,7 +203,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
         contents: [{
           uri,
           mimeType: "application/json",
-          text: JSON.stringify(await readTablesResource(catalog), jsonReplacer, 2)
+          text: JSON.stringify(await operations.track(readTablesResource(catalog)), jsonReplacer, 2)
         }]
       };
 
@@ -223,7 +226,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (!validated.valid) {
           throw new McpError(ErrorCode.InvalidParams, validated.errorMessage);
         }
-        const result = await queryTool.execute(validated.data);
+        const result = await operations.track(queryTool.execute(validated.data));
         return {
           content: [{
             type: "text",
@@ -240,7 +243,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return {
           content: [{
             type: "text",
-            text: JSON.stringify(await reportTool.execute(validated.data), jsonReplacer, 2)
+            text: JSON.stringify(await operations.track(reportTool.execute(validated.data)), jsonReplacer, 2)
           }]
         };
       }
@@ -249,7 +252,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return {
           content: [{
             type: "text",
-            text: JSON.stringify(await schemaTool.execute(), jsonReplacer, 2)
+            text: JSON.stringify(await operations.track(schemaTool.execute()), jsonReplacer, 2)
           }]
         };
         
@@ -277,6 +280,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
 // Initialize and start server
 async function main() {
+  // connect() starts listening; it doesn't wait for EOF. The SDK also closes
+  // the transport itself on fatal framing errors (not ordinary parse errors).
+  const { promise: stopped, resolve } = Promise.withResolvers<void>();
+  const stop = () => resolve();
+  const fail = () => {
+    process.exitCode = 1;
+    stop();
+  };
+  server.onclose = stop;
+  process.stdin.on('end', stop);
+  process.stdin.on('close', stop);
+  process.stdin.on('error', fail);
+  process.stdout.on('error', fail);
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+
   try {
     // Initialize database and catalog
     await db.initialize();
@@ -303,22 +322,26 @@ async function main() {
     // Start memory monitoring
     memoryManager.startMonitoring();
     
-    // Connect to transport
-    const transport = new StdioServerTransport();
-    await server.connect(transport);
-    
-    
-    // Handle shutdown
-    process.on('SIGINT', async () => {
-      memoryManager.stopMonitoring();
-      await db.close();
-      process.exit(0);
-    });
-    
-  } catch {
-    process.exit(1);
+    await server.connect(new StdioServerTransport());
+    await stopped;
+  } finally {
+    // Stop intake first. The SDK dispatches requests via microtasks and
+    // server.close() aborts their replies, so close only after draining.
+    process.stdin.pause();
+    await setImmediate();
+    await Promise.all([memoryManager.stopMonitoring(), operations.drain()]);
+    await loader.drainQueryLoads();
+    await db.close();
+    await server.close();
+    process.stdin.off('end', stop);
+    process.stdin.off('close', stop);
+    process.stdin.off('error', fail);
+    process.stdout.off('error', fail);
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
   }
 }
 
-// Start the server
-main().catch(() => {});
+main().catch(() => {
+  process.exitCode = 1;
+});

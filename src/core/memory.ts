@@ -1,6 +1,7 @@
 import type { HealthDataDB } from '../db/database';
 import type { FileCatalog } from '../db/catalog';
 import type { TableLoader } from '../db/loader';
+import { PendingWork } from './pending-work';
 
 interface MemoryStats {
   maxMemoryMB: number;
@@ -16,6 +17,7 @@ export class MemoryManager {
   private maxMemoryMB: number;
   private checkInterval: number = 30000; // 30 seconds
   private intervalId?: Timer;
+  private readonly checks = new PendingWork();
   
   constructor(
     db: HealthDataDB, 
@@ -31,16 +33,16 @@ export class MemoryManager {
   
   startMonitoring(): void {
     this.intervalId = setInterval(() => {
-      this.checkMemoryPressure().catch(() => {});
+      this.checks.track(this.checkMemoryPressure());
     }, this.checkInterval);
-    
   }
-  
-  stopMonitoring(): void {
+
+  stopMonitoring(): Promise<void> {
     if (this.intervalId) {
       clearInterval(this.intervalId);
       this.intervalId = undefined;
     }
+    return this.checks.drain();
   }
   
   private async checkMemoryPressure(): Promise<void> {

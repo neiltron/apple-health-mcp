@@ -579,6 +579,29 @@ describe('TableLoader concurrent lifecycle', () => {
     expect(files.getEntry(name)?.rowCount).toBe(1);
   });
 
+  test('a failed query returns before sibling imports but shutdown waits for them', async () => {
+    const bad = 'hkquantitytypeidentifierbad';
+    writeCsv(dir, 'HKQuantityTypeIdentifierBad.csv', 'unit,value', ['count,1']);
+    await files.refresh();
+    const { promise: blocked, resolve: release } = Promise.withResolvers<void>();
+    const load = importer.load.bind(importer);
+    importer.load = async (connection, table) => {
+      if (table.tableName === name) await blocked;
+      return load(connection, table);
+    };
+    try {
+      await expect(tables.ensureTablesForQuery(new Set([name, bad]))).rejects.toThrow('Failed to load');
+      expect(files.getLoadedTables()).toEqual([]);
+      const drained = tables.drainQueryLoads();
+      release();
+      await drained;
+      expect(files.getLoadedTables()).toEqual([name]);
+    } finally {
+      release();
+      await tables.drainQueryLoads();
+    }
+  });
+
   test('a request during eviction waits for the drop and reloads', async () => {
     await tables.ensureTableLoaded(name);
     await Promise.all([tables.unloadTable(metric), tables.ensureTableLoaded(name)]);
