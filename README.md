@@ -40,6 +40,13 @@ the same command, arguments, environment, and `stdio` transport.
 
 ### Upgrades and compatibility
 
+Existing `stdio` configurations using `HEALTH_DATA_DIR` need no changes for 1.4.7.
+If your setup works, leave it as is.
+
+**npm 12 caution:** On macOS arm64 with Node.js 24.24, a fresh `npx` launch
+of 1.4.7 failed with npm 12.2.3 (missing `duckdb.node`) but worked with
+npm 11.21.3. Even pinning the version you already use can trigger a fresh install.
+
 Check [GitHub Releases](https://github.com/neiltron/apple-health-mcp/releases)
 for changes to report calculations and accepted inputs, and for upgrade steps.
 For notifications, choose **Watch → Custom → Releases** on the repository.
