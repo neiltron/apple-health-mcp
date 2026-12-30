@@ -71,6 +71,11 @@ const healthReportInputSchema = {
       type: "array",
       items: { type: "string" },
       description: "Metrics to include (default: all)"
+    },
+    include_coverage: {
+      type: "boolean",
+      default: false,
+      description: "Include daily coverage counts for heart rate, activity and calories from loaded rows"
     }
   },
   required: ["report_type"]
