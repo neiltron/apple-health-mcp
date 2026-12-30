@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const [, , serverPath, reader] = process.argv;
 const child = spawn(process.execPath, [serverPath], { stdio: 'pipe', timeout: 5_000, killSignal: 'SIGKILL' });
@@ -18,7 +19,17 @@ try {
   }) + '\n');
   await ready;
   assert.ok(child.stdout.readableLength > 0 && child.stdout.readableLength < 2_000_000);
-  if (reader === 'disconnect') {
+  if (reader === 'SIGTERM' || reader === 'SIGINT') {
+    // Stay connected but never read. Give the child a turn to handle the
+    // first signal before sending the other; EOF must not count as a signal.
+    const second = reader === 'SIGTERM' ? 'SIGINT' : 'SIGTERM';
+    assert.ok(child.kill(reader));
+    await delay(150);
+    assert.equal(child.signalCode, null);
+    assert.equal(child.exitCode, null);
+    assert.ok(child.kill(second));
+    assert.deepEqual(await exit, [null, second]);
+  } else if (reader === 'disconnect') {
     child.stdout.destroy();
     assert.deepEqual(await exit, [1, null]);
   } else {

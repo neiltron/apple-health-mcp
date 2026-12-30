@@ -21,6 +21,8 @@ test('a stop during startup prevents connecting to already buffered input', asyn
   }, io);
   io.stdin.write(request(1));
   io.emit('SIGINT');
+  expect(io.listenerCount('SIGINT')).toBe(0);
+  expect(io.listenerCount('SIGTERM')).toBe(0);
   startup.resolve();
   await finished;
   expect(connectSpy).not.toHaveBeenCalled();
@@ -64,6 +66,8 @@ for (const reader of ['slow', 'disconnected']) {
     io.stdin.write(request(1) + request(2));
     await accepted.promise;
     io.emit('SIGTERM');
+    expect(io.listenerCount('SIGINT')).toBe(0);
+    expect(io.listenerCount('SIGTERM')).toBe(0);
     await Promise.race([writing.promise, finished]);
     await setImmediate();
     expect(server.transport).toBeDefined();

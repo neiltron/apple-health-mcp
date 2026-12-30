@@ -45,6 +45,16 @@ export async function runStdio(
     failed = true;
     stop();
   };
+  function restoreSignals() {
+    io.off('SIGINT', interrupt);
+    io.off('SIGTERM', interrupt);
+  }
+  function interrupt() {
+    // Even after EOF, the first signal is graceful. A second can terminate
+    // a process stuck flushing to a connected client that stopped reading.
+    restoreSignals();
+    stop();
+  }
   // A spontaneous SDK close is fatal. Ordinary parse errors don't close it.
   server.onclose = fail;
   stdin.on('end', stop);
@@ -52,8 +62,8 @@ export async function runStdio(
   stdin.on('error', fail);
   stdout.on('error', fail);
   stdout.on('close', fail);
-  io.on('SIGINT', stop);
-  io.on('SIGTERM', stop);
+  io.on('SIGINT', interrupt);
+  io.on('SIGTERM', interrupt);
 
   try {
     await runSession(async () => {
@@ -77,8 +87,7 @@ export async function runStdio(
       stdin.off('error', fail);
       stdout.off('error', fail);
       stdout.off('close', fail);
-      io.off('SIGINT', stop);
-      io.off('SIGTERM', stop);
+      restoreSignals();
       await server.close();
     }
   }

@@ -246,7 +246,7 @@ describe('built MCP stdio', () => {
     }
   }, 20_000);
 
-  for (const reader of ['slow', 'disconnect']) {
+  for (const reader of ['slow', 'disconnect', 'SIGTERM', 'SIGINT']) {
     test(`buffered Node pipe after EOF: ${reader}`, () => {
       const client = join(process.cwd(), 'src', 'test-helpers', 'stdio-reader.mjs');
       execFileSync(nodePath, [client, serverPath, reader], {
