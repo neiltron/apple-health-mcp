@@ -26,10 +26,13 @@ interface JsonRpcResponse {
 let buildDir: string;
 let dataDir: string;
 let serverPath: string;
+let nodePath: string;
 
 beforeAll(() => {
   buildDir = mkdtempSync(join(process.cwd(), 'node_modules', '.health-query-stdio-build-'));
   dataDir = mkdtempSync(join(process.cwd(), 'node_modules', '.health-query-stdio-data-'));
+  // Version manager shims may need the parent's HOME to select the real Node binary.
+  nodePath = execFileSync('node', ['-p', 'process.execPath'], { encoding: 'utf8' }).trim();
   execFileSync(
     'bun',
     [
@@ -64,12 +67,25 @@ function startServer({ directory, cwd = buildDir, timezone = 'UTC' }: ServerOpti
   // No CLI arguments or inherited health configuration, even on a developer's machine.
   const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: cwd, TZ: timezone, MAX_MEMORY_MB: '512' };
   if (directory) env.HEALTH_DATA_DIR = directory;
-  const child = spawn('node', [serverPath], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
-  child.stderr.resume();
+  const child = spawn(nodePath, [serverPath], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
   let nextId = 1;
   const stdoutLines: string[] = [];
-  const waiters = new Map<number, (response: JsonRpcResponse) => void>();
+  const waiters = new Map<number, (response: JsonRpcResponse | Error) => void>();
   let buffer = '';
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk: string) => {
+    stderr = (stderr + chunk).slice(-2048);
+  });
+  const failPending = (error: Error) => {
+    for (const waiter of waiters.values()) waiter(error);
+    waiters.clear();
+  };
+  child.on('error', failPending);
+  child.stdin.on('error', failPending);
+  child.on('close', (code, signal) => {
+    failPending(new Error(`MCP server exited (${signal ?? code}) before responding. ${stderr}`));
+  });
 
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk: string) => {
@@ -102,16 +118,17 @@ function startServer({ directory, cwd = buildDir, timezone = 'UTC' }: ServerOpti
 
   const request = (method: string, params: JsonRpcObject = {}): Promise<JsonRpcResponse> => {
     const id = nextId++;
-    send({ jsonrpc: '2.0', id, method, params });
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         waiters.delete(id);
-        reject(new Error(`Timed out waiting for JSON-RPC response ${id}`));
+        reject(new Error(`Timed out waiting for ${method} response ${id}. ${stderr}`));
       }, 5_000);
       waiters.set(id, (response) => {
         clearTimeout(timeout);
-        resolve(response);
+        if (response instanceof Error) reject(response);
+        else resolve(response);
       });
+      send({ jsonrpc: '2.0', id, method, params });
     });
   };
 
@@ -221,10 +238,14 @@ describe('built MCP stdio', () => {
     try {
       await session.initialize();
       await expectTools(session);
-      expect(await session.readResource('health://tables')).toEqual({ totalTables: 0, tables: [] });
+      expect(await session.readResource('health://tables')).toMatchObject({ totalTables: 0, tables: [] });
       expect(await session.callJson('health_schema')).toMatchObject({
         error: expect.any(String), suggestion: expect.stringContaining('HEALTH_DATA_DIR')
       });
+      const missing = await session.request('tools/call', {
+        name: 'health_query', arguments: { query: 'SELECT value FROM HKQuantityTypeIdentifierStepCount' }
+      });
+      expect(missing.error?.message).toMatch(/StepCount.*does not exist/i);
     } finally {
       await session.close();
     }
@@ -284,21 +305,25 @@ describe('built MCP stdio', () => {
       const multiple = await session.request('tools/call', {
         name: 'health_query', arguments: { query: `SELECT * FROM ${steps}; SELECT 1` }
       });
-      expect(multiple.error).toBeDefined();
-      const cold = { name: sleep, loaded: false, rowCount: null };
-      expect(await session.readResource('health://tables')).toEqual({
-        totalTables: 2,
-        tables: expect.arrayContaining([cold, { name: steps, loaded: false, rowCount: null }])
-      });
+      expect(multiple.error?.message).toContain('Only one DuckDB SELECT-family statement');
+
+      const expectTables = async (stepRows: number | null) => {
+        const catalog = await session.readResource('health://tables');
+        expect(catalog.totalTables).toBe(2);
+        expect(catalog.tables).toHaveLength(2);
+        expect(catalog.tables).toEqual(expect.arrayContaining([
+          expect.objectContaining({ name: sleep, loaded: false, rowCount: null }),
+          expect.objectContaining({ name: steps, loaded: stepRows !== null, rowCount: stepRows })
+        ]));
+      };
+      await expectTables(null);
       expect(await session.callJson('health_query', {
         query: `SELECT sourceName, unit, value FROM ${steps} ORDER BY startDate`
       })).toMatchObject({
         columns: ['sourceName', 'unit', 'value'], rowCount: 2,
         rows: [['Phone', 'count', 120], ['Watch', 'count', 350]]
       });
-      expect(await session.readResource('health://tables')).toMatchObject({
-        tables: expect.arrayContaining([cold, { name: steps, loaded: true, rowCount: 2 }])
-      });
+      await expectTables(2);
 
       const tool = await session.callJson('health_schema');
       const resource = await session.readResource('health://schema');
