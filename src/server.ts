@@ -107,7 +107,7 @@ const schemaTool = new HealthSchemaTool(db, catalog, loader);
 // Create MCP server
 const server = new Server({
   name: "apple-health-mcp",
-  version: "1.4.6",
+  version: "1.4.7",
 }, {
   capabilities: {
     tools: {},
