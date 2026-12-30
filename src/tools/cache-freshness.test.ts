@@ -49,9 +49,9 @@ afterEach(async () => {
   rmSync(dataDir, { recursive: true, force: true });
 });
 
-const report = () => reports.execute({
+const report = (includeCoverage?: boolean) => reports.execute({
   report_type: 'custom', start_date: '2026-01-01', end_date: '2026-01-02',
-  include_metrics: ['activity']
+  include_metrics: ['activity'], include_coverage: includeCoverage
 });
 const tables = () => queries.execute({ query: 'SHOW TABLES' });
 
@@ -69,10 +69,14 @@ test('identical SQL reflects a new dated export loaded by health_schema', async 
 });
 
 test('a report reloads its metric after refresh before consulting the cache', async () => {
-  expect((await report()).sections[0].data.totalSteps).toBe(10);
+  const before = (await report(true)).sections[0];
+  expect(before.data.totalSteps).toBe(10);
+  expect(before.coverage).toEqual({ daysWithRows: 1, daysUsed: 1, daysExcluded: 0, daysWithoutRows: 1 });
   replaceExport();
   await catalog.refresh();
-  expect((await report()).sections[0].data.totalSteps).toBe(30);
+  const after = (await report(true)).sections[0];
+  expect(after.data.totalSteps).toBe(30);
+  expect(after.coverage).toEqual({ daysWithRows: 2, daysUsed: 2, daysExcluded: 0, daysWithoutRows: 0 });
 });
 
 test('unchanged tables still allow cache hits for both tools', async () => {
@@ -88,7 +92,32 @@ test('unchanged tables still allow cache hits for both tools', async () => {
   };
   await queries.execute({ query });
   await report();
+  expect((await report(true)).sections[0].coverage.daysUsed).toBe(1);
+  expect((await report(false)).sections[0]).not.toHaveProperty('coverage');
   expect(statements).toEqual([]);
+});
+
+test('heart-rate coverage shares one aggregate across flag values and loads no steps', async () => {
+  writeCsv(dataDir, 'HKQuantityTypeIdentifierHeartRate.csv', 'startDate,unit,value', [
+    '2026-01-01 08:00:00 +0000,bpm,60'
+  ]);
+  await catalog.refresh();
+  await loader.ensureTableLoaded('hkquantitytypeidentifierheartrate');
+  const execute = db.execute.bind(db);
+  let reads = 0;
+  db.execute = async sql => {
+    reads++;
+    return execute(sql);
+  };
+  const args = {
+    report_type: 'custom' as const, start_date: '2026-01-01', end_date: '2026-01-02', include_metrics: ['heart_rate']
+  };
+  const original = await reports.execute(args);
+  const extended = await reports.execute({ ...args, include_coverage: true });
+  expect(extended.sections[0].coverage.daysUsed).toBe(1);
+  expect(original.sections[0]).not.toHaveProperty('coverage');
+  expect(reads).toBe(1);
+  expect(catalog.getEntry(steps.toLowerCase())?.loaded).toBe(false);
 });
 
 test('metadata sees a drop during eviction and a subsequent cold load', async () => {

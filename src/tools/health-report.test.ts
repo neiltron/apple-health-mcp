@@ -333,7 +333,7 @@ describe('HealthReportTool workout kind exclusion', () => {
   });
 });
 
-async function customReport(write: (dir: string) => void) {
+async function customReport(write: (dir: string) => void, includeCoverage = false) {
   const dir = mkdtempSync(join(tmpdir(), 'health-report-accuracy-'));
   const database = new HealthDataDB({ dataDir: dir, maxMemoryMB: 512 });
   try {
@@ -343,7 +343,8 @@ async function customReport(write: (dir: string) => void) {
     await catalog.initialize();
     const loader = new TableLoader(database, catalog);
     return await new HealthReportTool(database, new QueryCache(100), catalog, loader).execute({
-      report_type: 'custom', start_date: '2025-01-01', end_date: '2025-01-03'
+      report_type: 'custom', start_date: '2025-01-01', end_date: '2025-01-03',
+      include_coverage: includeCoverage
     });
   } finally {
     await database.close();
@@ -398,6 +399,78 @@ function quantities(dir: string, metric: string, rows: string[]): void {
     rows.map(row => `${type},${row}`));
 }
 
+describe('report coverage', () => {
+  test('uses local start dates and counts a mixed heart-rate day once as used', async () => {
+    const result = await customReport(dir => quantities(dir, 'HeartRate', [
+      'Watch,2024-12-31 23:30:00 -0500,2024-12-31 23:30:00 -0500,bpm,120',
+      'Watch,2025-01-01 00:30:00 +0500,2025-01-01 00:30:00 +0500,bpm,60',
+      'Phone,2025-01-01 01:00:00 +0500,2025-01-01 01:00:00 +0500,count,900',
+      'Phone,2025-01-02 01:00:00 +0000,2025-01-02 01:00:00 +0000,bpm,',
+      'Watch,2025-01-03 23:00:00 -0500,2025-01-03 23:00:00 -0500,bpm,-10',
+      'Watch,2025-01-03 23:30:00 -0500,2025-01-03 23:30:00 -0500,,90'
+    ]), true);
+    const heart = sectionByTitle(result, 'Heart Rate');
+    expect(result.period.days).toBe(3);
+    expect(heart.data.average).toBe(60);
+    expect(heart.summary).toContain('excluded 3 readings');
+    expect(heart.coverage).toEqual({ daysWithRows: 2, daysUsed: 1, daysExcluded: 1, daysWithoutRows: 1 });
+    expect(sectionByTitle(result, 'Activity').coverage).toBeNull();
+    expect(sectionByTitle(result, 'Calories').coverage).toEqual({ active: null, basal: null, pairedDays: 0 });
+    expect(sectionByTitle(result, 'Sleep')).not.toHaveProperty('coverage');
+    expect(sectionByTitle(result, 'Workouts')).not.toHaveProperty('coverage');
+  });
+
+  test('distinguishes measured zero steps from an excluded day and a day without rows', async () => {
+    const result = await customReport(dir => quantities(dir, 'StepCount', [
+      'Watch,2025-01-01 23:00:00 +0000,2025-01-02 01:00:00 +0000,count,0',
+      'Watch,2025-01-03 01:00:00 +0000,2025-01-03 02:00:00 +0000,count,100',
+      'Phone,2025-01-03 01:30:00 +0000,2025-01-03 02:30:00 +0000,count,100'
+    ]), true);
+    const activity = sectionByTitle(result, 'Activity');
+    expect(activity.data.averageDailySteps).toBe(0);
+    expect(activity.data.totalSteps).toBeNull();
+    expect(activity.coverage).toEqual({ daysWithRows: 2, daysUsed: 1, daysExcluded: 1, daysWithoutRows: 1 });
+    expect(sectionByTitle(result, 'Heart Rate').coverage).toBeNull();
+  });
+
+  test('a present calorie component can have fewer usable days than the other and no pairs', async () => {
+    const result = await customReport(dir => {
+      quantities(dir, 'ActiveEnergyBurned', [
+        'Watch,2025-01-01 01:00:00 +0000,2025-01-01 02:00:00 +0000,kcal,0',
+        'Watch,2025-01-02 01:00:00 +0000,2025-01-02 02:00:00 +0000,kcal,100'
+      ]);
+      quantities(dir, 'BasalEnergyBurned', [
+        'Watch,2025-01-02 01:00:00 +0000,2025-01-02 02:00:00 +0000,W,50',
+        'Watch,2025-01-03 01:00:00 +0000,2025-01-03 02:00:00 +0000,kcal,60'
+      ]);
+    }, true);
+    const { data, coverage } = sectionByTitle(result, 'Calories');
+    expect(data.averageActiveCalories).toBe(50);
+    expect(data.averageBasalCalories).toBe(60);
+    expect(data.averageTotalCalories).toBeNull();
+    expect(coverage).toEqual({
+      active: { daysWithRows: 2, daysUsed: 2, daysExcluded: 0, daysWithoutRows: 1 },
+      basal: { daysWithRows: 2, daysUsed: 1, daysExcluded: 1, daysWithoutRows: 1 },
+      pairedDays: 0
+    });
+  });
+
+  test('present tables with no rows in range have counts, not null coverage', async () => {
+    const result = await customReport(dir => {
+      for (const metric of ['HeartRate', 'StepCount', 'BasalEnergyBurned']) {
+        quantities(dir, metric, ['Watch,2024-12-31 23:00:00 +0000,2025-01-01 01:00:00 +0000,kcal,50']);
+      }
+    }, true);
+    const empty = { daysWithRows: 0, daysUsed: 0, daysExcluded: 0, daysWithoutRows: 3 };
+    for (const title of ['Heart Rate', 'Activity', 'Calories']) {
+      expect(sectionByTitle(result, title).data).toEqual({});
+    }
+    expect(sectionByTitle(result, 'Heart Rate').coverage).toEqual(empty);
+    expect(sectionByTitle(result, 'Activity').coverage).toEqual(empty);
+    expect(sectionByTitle(result, 'Calories').coverage).toEqual({ active: null, basal: empty, pairedDays: 0 });
+  });
+});
+
 describe('report quantity totals', () => {
   test('withholds both days of a step overlap but keeps adjacent intervals and a point', async () => {
     const result = await customReport(dir => quantities(dir, 'StepCount', [
@@ -445,8 +518,13 @@ describe('report quantity totals', () => {
         'Watch,2025-01-01 02:00:00 +0000,2025-01-01 03:00:00 +0000,cal,50000',
         'Watch,2025-01-02 01:00:00 +0000,2025-01-02 03:00:00 +0000,J,627600'
       ]);
+    }, true);
+    const { data, summary, coverage } = sectionByTitle(result, 'Calories');
+    expect(coverage).toEqual({
+      active: { daysWithRows: 3, daysUsed: 2, daysExcluded: 1, daysWithoutRows: 0 },
+      basal: { daysWithRows: 2, daysUsed: 2, daysExcluded: 0, daysWithoutRows: 1 },
+      pairedDays: 1
     });
-    const { data, summary } = sectionByTitle(result, 'Calories');
     expect(data.averageActiveCalories).toBe(75); // 150 and a genuine zero
     expect(data.averageBasalCalories).toBe(600); // 1050 and 150
     expect(data.averageTotalCalories).toBe(1200); // only day 1 has both
@@ -460,8 +538,13 @@ describe('report quantity totals', () => {
       'Watch,2025-01-01 02:00:00 +0000,2025-01-01 03:00:00 +0000,W,100',
       'Watch,2025-01-02 01:00:00 +0000,2025-01-02 02:00:00 +0000,,150',
       'Watch,2025-01-03 01:00:00 +0000,2025-01-03 02:00:00 +0000,Cal,300'
-    ]));
-    const { data, summary } = sectionByTitle(result, 'Calories');
+    ]), true);
+    const { data, summary, coverage } = sectionByTitle(result, 'Calories');
+    expect(coverage).toEqual({
+      active: { daysWithRows: 3, daysUsed: 1, daysExcluded: 2, daysWithoutRows: 0 },
+      basal: null,
+      pairedDays: 0
+    });
     expect(data.averageActiveCalories).toBe(300);
     expect(data.averageBasalCalories).toBeNull();
     expect(data.averageTotalCalories).toBeNull();
