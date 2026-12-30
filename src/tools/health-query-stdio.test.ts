@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { version } from '../../package.json';
 import { writeCsv } from '../test-helpers/csv-fixtures';
 
 type JsonRpcValue = string | number | boolean | null | JsonRpcObject | JsonRpcValue[];
@@ -53,7 +54,19 @@ afterAll(() => {
   rmSync(dataDir, { recursive: true, force: true });
 });
 
-function protocolSession(child: ChildProcessWithoutNullStreams) {
+interface ServerOptions {
+  directory?: string;
+  cwd?: string;
+  timezone?: string;
+}
+
+function startServer({ directory, cwd = buildDir, timezone = 'UTC' }: ServerOptions) {
+  // No CLI arguments or inherited health configuration, even on a developer's machine.
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: cwd, TZ: timezone, MAX_MEMORY_MB: '512' };
+  if (directory) env.HEALTH_DATA_DIR = directory;
+  const child = spawn('node', [serverPath], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  child.stderr.resume();
+  let nextId = 1;
   const stdoutLines: string[] = [];
   const waiters = new Map<number, (response: JsonRpcResponse) => void>();
   let buffer = '';
@@ -87,7 +100,8 @@ function protocolSession(child: ChildProcessWithoutNullStreams) {
     child.stdin.write(`${JSON.stringify(message)}\n`);
   };
 
-  const request = (id: number, method: string, params: JsonRpcObject): Promise<JsonRpcResponse> => {
+  const request = (method: string, params: JsonRpcObject = {}): Promise<JsonRpcResponse> => {
+    const id = nextId++;
     send({ jsonrpc: '2.0', id, method, params });
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -101,21 +115,41 @@ function protocolSession(child: ChildProcessWithoutNullStreams) {
     });
   };
 
-  const finish = () => {
+  const close = async () => {
+    await stopChild(child);
     if (buffer.length > 0) stdoutLines.push(buffer);
+    for (const line of stdoutLines) {
+      // SAFETY: parsing and checking the protocol version is the assertion under test.
+      const record = JSON.parse(line) as JsonRpcResponse;
+      expect(record.jsonrpc).toBe('2.0');
+    }
   };
 
   const initialize = async () => {
-    const initialized = await request(1, 'initialize', {
+    const initialized = await request('initialize', {
       protocolVersion: '2025-06-18',
       capabilities: {},
       clientInfo: { name: 'health-query-stdio-test', version: '1.0.0' }
     });
     expect(initialized.error).toBeUndefined();
+    expect(initialized.result).toMatchObject({
+      protocolVersion: '2025-06-18',
+      serverInfo: { name: 'apple-health-mcp', version },
+      capabilities: { tools: {}, resources: {}, prompts: {} }
+    });
     send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
   };
 
-  return { stdoutLines, initialize, request, finish };
+  return { stdoutLines, initialize, request, close };
+}
+
+function toolText(response: JsonRpcResponse): string {
+  expect(response.error).toBeUndefined();
+  // SAFETY: verify the single MCP text block before reading it.
+  const result = response.result as { content: Array<{ type: string; text: string }> };
+  expect(result.content).toHaveLength(1);
+  expect(result.content[0].type).toBe('text');
+  return result.content[0].text;
 }
 
 async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
@@ -132,19 +166,9 @@ async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
   }
 }
 
-describe('built MCP stdio query guardrails', () => {
+describe('built MCP stdio', () => {
   test('rejects stdout logging and keeps the following query on the JSON-RPC stream', async () => {
-    const child = spawn('node', [serverPath], {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        HEALTH_DATA_DIR: dataDir,
-        MAX_MEMORY_MB: '512'
-      },
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    child.stderr.resume();
-    const session = protocolSession(child);
+    const session = startServer({ directory: dataDir });
     const marker = 'health-query-native-stdout-marker';
     let logging: JsonRpcResponse | undefined;
     let serializedSql: JsonRpcResponse | undefined;
@@ -153,25 +177,24 @@ describe('built MCP stdio query guardrails', () => {
     try {
       await session.initialize();
 
-      logging = await session.request(2, 'tools/call', {
+      logging = await session.request('tools/call', {
         name: 'health_query',
         arguments: {
           query: "SELECT * FROM enable_logging(storage := 'stdout')"
         }
       });
-      serializedSql = await session.request(3, 'tools/call', {
+      serializedSql = await session.request('tools/call', {
         name: 'health_query',
         arguments: {
           query: "SELECT * FROM json_execute_serialized_sql('{}')"
         }
       });
-      benign = await session.request(4, 'tools/call', {
+      benign = await session.request('tools/call', {
         name: 'health_query',
         arguments: { query: `SELECT 1 /* ${marker} */` }
       });
     } finally {
-      await stopChild(child);
-      session.finish();
+      await session.close();
     }
 
     expect(logging).toBeDefined();
@@ -184,10 +207,6 @@ describe('built MCP stdio query guardrails', () => {
     expect(benign!.error).toBeUndefined();
 
     for (const line of session.stdoutLines) {
-      // SAFETY: successful parsing is the assertion under test; the response
-      // shape is then checked through its required jsonrpc field.
-      const record = JSON.parse(line) as JsonRpcResponse;
-      expect(record.jsonrpc).toBe('2.0');
       expect(line).not.toContain(marker);
       expect(line.toLowerCase()).not.toContain('querylog');
     }
@@ -204,15 +223,10 @@ describe('built MCP stdio query guardrails', () => {
         `${stamp},${stamp},${value}`
       ]);
     }
-    const child = spawn('node', [serverPath], {
-      env: { ...process.env, TZ: 'Europe/Berlin', HEALTH_DATA_DIR: reportDir, MAX_MEMORY_MB: '512' },
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    child.stderr.resume();
-    const session = protocolSession(child);
+    const session = startServer({ directory: reportDir, timezone: 'Europe/Berlin' });
     try {
       await session.initialize();
-      const listing = await session.request(2, 'tools/list', {});
+      const listing = await session.request('tools/list', {});
       // SAFETY: the server returns a list of tool descriptions; check the report schema below.
       const { tools } = listing.result as { tools: JsonRpcObject[] };
       expect(tools.find(tool => tool.name === 'health_report')).toMatchObject({
@@ -220,8 +234,7 @@ describe('built MCP stdio query guardrails', () => {
       });
 
       const args = { report_type: 'custom', start_date: '2025-01-01', end_date: '2025-01-01' };
-      let id = 3;
-      const call = (options: JsonRpcObject) => session.request(id++, 'tools/call', {
+      const call = (options: JsonRpcObject) => session.request('tools/call', {
         name: 'health_report', arguments: { ...args, ...options }
       });
       for (const invalid of ['true', 1, null]) {
@@ -237,14 +250,7 @@ describe('built MCP stdio query guardrails', () => {
         const rejected = await call({ ...dates, include_coverage: true });
         expect(rejected.error?.code).toBe(-32602);
       }
-      const report = async (options: JsonRpcObject) => {
-        const response = await call(options);
-        expect(response.error).toBeUndefined();
-        // SAFETY: verify the MCP text content before parsing the report.
-        const result = response.result as { content: Array<{ type: string; text: string }> };
-        expect(result.content[0].type).toBe('text');
-        return JSON.parse(result.content[0].text);
-      };
+      const report = async (options: JsonRpcObject) => JSON.parse(toolText(await call(options)));
       const original = await report({});
       const extended = await report({ include_coverage: true });
       const disabled = await report({ include_coverage: false });
@@ -260,7 +266,7 @@ describe('built MCP stdio query guardrails', () => {
         { ...original.sections[4], coverage: { active: day, basal: day, pairedDays: 1 } }
       ]);
     } finally {
-      await stopChild(child);
+      await session.close();
     }
   }, 20_000);
 
@@ -268,37 +274,27 @@ describe('built MCP stdio query guardrails', () => {
     writeCsv(dataDir, 'HKQuantityTypeIdentifierStepCount.csv', 'startDate,unit,value', [
       '2020-01-01 12:00:00 +0000,count,1200'
     ]);
-    const child = spawn('node', [serverPath], {
-      env: { ...process.env, HEALTH_DATA_DIR: dataDir, MAX_MEMORY_MB: '512' },
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    child.stderr.resume();
-    const session = protocolSession(child);
+    const session = startServer({ directory: dataDir });
     try {
       await session.initialize();
 
-      const responses = await Promise.all([2, 3].map(id => session.request(id, 'tools/call', {
+      const query = () => session.request('tools/call', {
         name: 'health_query',
         arguments: { query: 'SELECT value FROM HKQuantityTypeIdentifierStepCount', format: 'csv' }
-      })));
+      });
+      const responses = await Promise.all([query(), query()]);
       for (const response of responses) {
         expect(response.error).toBeUndefined();
         expect(response.result).toMatchObject({ content: [{ type: 'text', text: 'value\n1200' }] });
       }
     } finally {
-      await stopChild(child);
+      await session.close();
     }
   }, 20_000);
 
   for (const timezone of ['UTC', 'America/New_York']) {
     test(`returns CSV text and consistent dates in ${timezone}`, async () => {
-      const child = spawn('node', [serverPath], {
-        cwd: process.cwd(),
-        env: { ...process.env, TZ: timezone, HEALTH_DATA_DIR: dataDir, MAX_MEMORY_MB: '512' },
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-      child.stderr.resume();
-      const session = protocolSession(child);
+      const session = startServer({ directory: dataDir, timezone });
       try {
         await session.initialize();
 
@@ -306,24 +302,18 @@ describe('built MCP stdio query guardrails', () => {
           DATE '2026-07-27' AS day, 'say "hi",' || chr(10) || 'next' AS label,
           42::BIGINT AS count, NULL AS missing`;
         const texts: Record<string, string> = {};
-        let id = 2;
         for (const format of ['csv', 'json', 'summary']) {
-          const response = await session.request(id++, 'tools/call', {
+          const response = await session.request('tools/call', {
             name: 'health_query', arguments: { query, format }
           });
-          expect(response.error).toBeUndefined();
-          // SAFETY: assert the MCP text content shape before reading it.
-          const result = response.result as { content: Array<{ type: string; text: string }> };
-          expect(result.content).toHaveLength(1);
-          expect(result.content[0].type).toBe('text');
-          texts[format] = result.content[0].text;
+          texts[format] = toolText(response);
         }
         expect(texts.csv).toBe('sample,day,label,count,missing\n2026-07-27T00:30:00.123Z,2026-07-27T00:00:00.000Z,"say ""hi"",\nnext",42,');
         const rows = [['2026-07-27T00:30:00.123Z', '2026-07-27T00:00:00.000Z', 'say "hi",\nnext', '42', null]];
         expect(JSON.parse(texts.json).rows).toEqual(rows);
         expect(JSON.parse(texts.summary).sampleRows).toEqual(rows);
       } finally {
-        await stopChild(child);
+        await session.close();
       }
     }, 20_000);
   }
