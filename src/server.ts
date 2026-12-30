@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 
-import { setImmediate } from "node:timers/promises";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { runStdio } from "./stdio.js";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation";
 import {
@@ -270,49 +269,10 @@ async function callTool(health: HealthSession, request: CallToolRequest): Promis
   }
 }
 
-// Initialize and start server
-async function main() {
-  // connect() starts listening; it doesn't wait for EOF. The SDK also closes
-  // the transport itself on fatal framing errors (not ordinary parse errors).
-  const { promise: stopped, resolve } = Promise.withResolvers<void>();
-  const stop = () => resolve();
-  const fail = () => {
-    process.exitCode = 1;
-    stop();
-  };
-  server.onclose = stop;
-  process.stdin.on('end', stop);
-  process.stdin.on('close', stop);
-  process.stdin.on('error', fail);
-  process.stdout.on('error', fail);
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
-
-  try {
-    await withHealth(config, async health => {
-      server.setRequestHandler(ReadResourceRequestSchema, request => readResource(health, request));
-      server.setRequestHandler(CallToolRequestSchema, request => callTool(health, request));
-      try {
-        await server.connect(new StdioServerTransport());
-        await stopped;
-      } finally {
-        // Stop intake and let the SDK dispatch already-read messages via
-        // microtasks. Closing the transport now would abort their replies.
-        process.stdin.pause();
-        await setImmediate();
-      }
-    });
-  } finally {
-    await server.close();
-    process.stdin.off('end', stop);
-    process.stdin.off('close', stop);
-    process.stdin.off('error', fail);
-    process.stdout.off('error', fail);
-    process.off('SIGINT', stop);
-    process.off('SIGTERM', stop);
-  }
-}
-
-main().catch(() => {
+runStdio(server, connect => withHealth(config, async health => {
+  server.setRequestHandler(ReadResourceRequestSchema, request => readResource(health, request));
+  server.setRequestHandler(CallToolRequestSchema, request => callTool(health, request));
+  await connect();
+})).catch(() => {
   process.exitCode = 1;
 });

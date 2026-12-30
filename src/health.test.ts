@@ -2,8 +2,11 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { MemoryManager } from './core/memory';
 import { HealthDataDB } from './db/database';
+import { FileCatalog } from './db/catalog';
+import { TableLoader } from './db/loader';
 import { withHealth, InvalidReportPeriodError } from './health';
 import { writeCsv } from './test-helpers/csv-fixtures';
 
@@ -74,6 +77,46 @@ describe('withHealth', () => {
       expect(stop).toHaveBeenCalledTimes(1);
       expect(close).toHaveBeenCalledTimes(1);
     } finally {
+      stop.mockRestore();
+      close.mockRestore();
+    }
+  });
+
+  test('shutdown waits for an eviction already started by the memory monitor', async () => {
+    const ticked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const interval = spyOn(globalThis, 'setInterval');
+    const stop = spyOn(MemoryManager.prototype, 'stopMonitoring');
+    const close = spyOn(HealthDataDB.prototype, 'close');
+    // Keep the real pressure calculation, but simulate a large table with one row.
+    const markLoaded = FileCatalog.prototype.markLoaded;
+    const mark = spyOn(FileCatalog.prototype, 'markLoaded').mockImplementation(function (this: FileCatalog, name) {
+      markLoaded.call(this, name, 30_000_000);
+    });
+    const eviction = spyOn(TableLoader.prototype, 'unloadTable').mockImplementation(() => release.promise);
+    try {
+      const session = withHealth({ dataDir }, async health => {
+        await health.query({ query });
+        const [tick] = interval.mock.calls[0];
+        tick();
+        await setImmediate();
+        ticked.resolve();
+      });
+      try {
+        await Promise.race([ticked.promise, session]);
+        await setImmediate();
+        expect(eviction).toHaveBeenCalledWith(steps);
+        expect(stop).toHaveBeenCalledTimes(1);
+        expect(close).not.toHaveBeenCalled();
+      } finally {
+        release.resolve();
+        await session;
+      }
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      interval.mockRestore();
+      eviction.mockRestore();
+      mark.mockRestore();
       stop.mockRestore();
       close.mockRestore();
     }

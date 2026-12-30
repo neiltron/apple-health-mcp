@@ -231,6 +231,31 @@ async function expectTools(session: ReturnType<typeof startServer>) {
 }
 
 describe('built MCP stdio', () => {
+  test('a malformed line is recoverable but a fatal framing error releases open stdin', async () => {
+    const session = startServer({});
+    try {
+      await session.initialize();
+      session.child.stdin.write('invalid JSON\n');
+      await expectTools(session);
+      const exit = session.waitForExit();
+      // One byte beyond the SDK buffer, without a newline or EOF.
+      session.child.stdin.write(Buffer.alloc(10 * 1024 * 1024 + 1, 32));
+      expect(await exit).toEqual([1, null]);
+    } finally {
+      await session.close();
+    }
+  }, 20_000);
+
+  for (const reader of ['slow', 'disconnect']) {
+    test(`buffered Node pipe after EOF: ${reader}`, () => {
+      const client = join(process.cwd(), 'src', 'test-helpers', 'stdio-reader.mjs');
+      execFileSync(nodePath, [client, serverPath, reader], {
+        cwd: buildDir, env: { PATH: process.env.PATH, HOME: buildDir, MAX_MEMORY_MB: '512' },
+        stdio: 'pipe', timeout: 10_000
+      });
+    }, 15_000);
+  }
+
   test('EOF drains accepted requests and exits without a signal', async () => {
     const directory = mkdtempSync(join(dataDir, 'eof-'));
     writeCsv(directory, 'HKQuantityTypeIdentifierStepCount.csv', 'startDate,unit,value', [
