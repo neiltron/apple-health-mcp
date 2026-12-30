@@ -7,25 +7,19 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation";
 import {
   CallToolRequestSchema,
+  type CallToolRequest,
+  type CallToolResult,
   ListToolsRequestSchema,
   ListPromptsRequestSchema,
   GetPromptRequestSchema,
   ListResourcesRequestSchema,
   ReadResourceRequestSchema,
+  type ReadResourceRequest,
   ErrorCode,
   McpError
 } from "@modelcontextprotocol/sdk/types.js";
 
-import { HealthDataDB } from "./db/database.js";
-import { FileCatalog, readTablesResource } from "./db/catalog.js";
-import { TableLoader } from "./db/loader.js";
-import { defaultRegistry } from "./importers/index.js";
-import { PendingWork } from "./core/pending-work.js";
-import { QueryCache } from "./core/cache.js";
-import { MemoryManager } from "./core/memory.js";
-import { HealthQueryTool } from "./tools/health-query.js";
-import { HealthReportTool, InvalidReportPeriodError } from "./tools/health-report.js";
-import { HealthSchemaTool } from "./tools/health-schema.js";
+import { withHealth, InvalidReportPeriodError, type HealthConfig, type HealthSession } from "./health.js";
 import { jsonReplacer } from "./utils.js";
 import { PROMPTS, buildPromptMessages } from "./prompts.js";
 import type { HealthQueryArgs, HealthReportArgs } from "./types.js";
@@ -94,18 +88,17 @@ if (!DATA_DIR) {
   process.stderr.write('apple-health-mcp: HEALTH_DATA_DIR is not set; starting with no tables\n');
 }
 
-// Initialize components
-const db = new HealthDataDB({ dataDir: DATA_DIR, maxMemoryMB: MAX_MEMORY_MB });
-const catalog = new FileCatalog(DATA_DIR, defaultRegistry());
-const loader = new TableLoader(db, catalog);
-const cache = new QueryCache(CACHE_SIZE);
-const memoryManager = new MemoryManager(db, catalog, loader, MAX_MEMORY_MB);
-
-// Initialize tools
-const queryTool = new HealthQueryTool(db, cache, loader);
-const reportTool = new HealthReportTool(db, cache, catalog, loader);
-const operations = new PendingWork();
-const schemaTool = new HealthSchemaTool(db, catalog, loader);
+const config: HealthConfig = {
+  dataDir: DATA_DIR,
+  maxMemoryMB: MAX_MEMORY_MB,
+  cacheSize: CACHE_SIZE,
+  onCatalogWarning(warning) {
+    const reason = warning.kind === 'empty'
+      ? `no health CSV files found in HEALTH_DATA_DIR (${DATA_DIR})`
+      : `could not read HEALTH_DATA_DIR (${DATA_DIR}): ${warning.message}`;
+    process.stderr.write(`apple-health-mcp: ${reason}; starting with no tables\n`);
+  }
+};
 
 // Create MCP server
 const server = new Server({
@@ -185,7 +178,7 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => ({
 }));
 
 // Read a resource
-server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+async function readResource(health: HealthSession, request: ReadResourceRequest) {
   const { uri } = request.params;
 
   switch (uri) {
@@ -194,7 +187,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
         contents: [{
           uri,
           mimeType: "application/json",
-          text: JSON.stringify(await operations.track(schemaTool.execute()), jsonReplacer, 2)
+          text: JSON.stringify(await health.schema(), jsonReplacer, 2)
         }]
       };
 
@@ -203,7 +196,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
         contents: [{
           uri,
           mimeType: "application/json",
-          text: JSON.stringify(await operations.track(readTablesResource(catalog)), jsonReplacer, 2)
+          text: JSON.stringify(await health.tables(), jsonReplacer, 2)
         }]
       };
 
@@ -213,12 +206,12 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
         `Unknown resource: ${uri}`
       );
   }
-});
+}
 
 // Handle tool calls
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+async function callTool(health: HealthSession, request: CallToolRequest): Promise<CallToolResult> {
   const { name, arguments: args } = request.params;
-  
+
   try {
     switch (name) {
       case "health_query": {
@@ -226,7 +219,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (!validated.valid) {
           throw new McpError(ErrorCode.InvalidParams, validated.errorMessage);
         }
-        const result = await operations.track(queryTool.execute(validated.data));
+        const result = await health.query(validated.data);
         return {
           content: [{
             type: "text",
@@ -234,7 +227,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           }]
         };
       }
-        
+
       case "health_report": {
         const validated = validateHealthReportArgs(args ?? {});
         if (!validated.valid) {
@@ -243,19 +236,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return {
           content: [{
             type: "text",
-            text: JSON.stringify(await operations.track(reportTool.execute(validated.data)), jsonReplacer, 2)
+            text: JSON.stringify(await health.report(validated.data), jsonReplacer, 2)
           }]
         };
       }
-        
+
       case "health_schema":
         return {
           content: [{
             type: "text",
-            text: JSON.stringify(await operations.track(schemaTool.execute()), jsonReplacer, 2)
+            text: JSON.stringify(await health.schema(), jsonReplacer, 2)
           }]
         };
-        
+
       default:
         throw new McpError(
           ErrorCode.MethodNotFound,
@@ -263,20 +256,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         );
     }
   } catch (error) {
-    
     if (error instanceof McpError) {
       throw error;
     }
     if (error instanceof InvalidReportPeriodError) {
       throw new McpError(ErrorCode.InvalidParams, error.message);
     }
-    
+
     throw new McpError(
       ErrorCode.InternalError,
       `Tool execution failed: ${error instanceof Error ? error.message : String(error)}`
     );
   }
-});
+}
 
 // Initialize and start server
 async function main() {
@@ -297,41 +289,20 @@ async function main() {
   process.on('SIGTERM', stop);
 
   try {
-    // Initialize database and catalog
-    await db.initialize();
-    
-    // Scan health data files. A missing or unreadable data directory must not
-    // prevent startup: clients can still connect and list tools, and
-    // health_schema reports the empty catalog with a pointer to
-    // HEALTH_DATA_DIR. health_schema's refresh() picks the files up once the
-    // directory appears. Warnings go to stderr; stdout is reserved for the
-    // protocol.
-    try {
-      await catalog.initialize();
-      if (Object.keys(catalog.getTableInfo()).length === 0) {
-        process.stderr.write(
-          `apple-health-mcp: no health CSV files found in HEALTH_DATA_DIR (${DATA_DIR}); starting with no tables\n`
-        );
+    await withHealth(config, async health => {
+      server.setRequestHandler(ReadResourceRequestSchema, request => readResource(health, request));
+      server.setRequestHandler(CallToolRequestSchema, request => callTool(health, request));
+      try {
+        await server.connect(new StdioServerTransport());
+        await stopped;
+      } finally {
+        // Stop intake and let the SDK dispatch already-read messages via
+        // microtasks. Closing the transport now would abort their replies.
+        process.stdin.pause();
+        await setImmediate();
       }
-    } catch (error) {
-      process.stderr.write(
-        `apple-health-mcp: could not read HEALTH_DATA_DIR (${DATA_DIR}): ${error instanceof Error ? error.message : String(error)}; starting with no tables\n`
-      );
-    }
-    
-    // Start memory monitoring
-    memoryManager.startMonitoring();
-    
-    await server.connect(new StdioServerTransport());
-    await stopped;
+    });
   } finally {
-    // Stop intake first. The SDK dispatches requests via microtasks and
-    // server.close() aborts their replies, so close only after draining.
-    process.stdin.pause();
-    await setImmediate();
-    await Promise.all([memoryManager.stopMonitoring(), operations.drain()]);
-    await loader.drainQueryLoads();
-    await db.close();
     await server.close();
     process.stdin.off('end', stop);
     process.stdin.off('close', stop);
