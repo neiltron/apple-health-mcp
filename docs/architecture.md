@@ -19,7 +19,17 @@ each request into an in-memory DuckDB database.
    metric types — and records the loaded state.
 6. Results are cached in memory and returned through the MCP transport.
 
-The process owns one DuckDB database. Nothing is persisted between launches.
+`src/server.ts` keeps one `withHealth(config, use)` session open for the
+stdio connection. The adapter owns argument validation, protocol responses
+and stderr diagnostics. `src/health.ts` provides `schema`, `tables`, `query`
+and `report` over one in-memory database. Nothing is persisted between launches.
+
+On stdin EOF or the first SIGINT or SIGTERM, the adapter stops reading and
+the session drains outstanding operations, imports and memory checks before
+closing DuckDB. The adapter lets pending replies finish writing, which can
+block if a client stays connected but stops reading. EOF does not count as a
+signal. After the first explicit signal, a second SIGINT or SIGTERM can
+terminate the process without waiting for cleanup or delivery.
 
 ## Components
 

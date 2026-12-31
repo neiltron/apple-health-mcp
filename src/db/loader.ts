@@ -1,12 +1,14 @@
 import type { HealthDataDB } from './database';
 import type { FileCatalog } from './catalog';
 import type { CatalogEntry } from '../types';
+import { PendingWork } from '../core/pending-work';
 
 export class TableLoader {
   private db: HealthDataDB;
   private catalog: FileCatalog;
   private inFlight = new Map<string, Promise<void>>();
   private revision = 0;
+  private readonly queryLoads = new PendingWork();
 
   constructor(db: HealthDataDB, catalog: FileCatalog) {
     this.db = db;
@@ -115,6 +117,12 @@ export class TableLoader {
   // reach the importer and the loader's lifecycle SQL.
   async ensureTablesForQuery(references: ReadonlySet<string>): Promise<void> {
     const requiredTables = this.catalog.getAllTables().filter(table => references.has(table));
-    await Promise.all(requiredTables.map(table => this.ensureTableLoaded(table)));
+    await Promise.all(requiredTables.map(table => this.queryLoads.track(this.ensureTableLoaded(table))));
+  }
+
+  // Promise.all reports the first failure immediately. Other imports (including
+  // any retries) can still be using DuckDB after that query has returned.
+  drainQueryLoads(): Promise<void> {
+    return this.queryLoads.drain();
   }
 }
