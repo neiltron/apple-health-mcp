@@ -140,6 +140,24 @@ Optional `include_metrics` values are `heart_rate`, `activity`, `sleep`, `workou
 heart rate, activity and calorie sections. Omit it or pass `false` for the
 usual report without coverage. Sleep and workouts are unchanged.
 
+## DuckDB 2 result compatibility
+
+- Use unique aliases, especially on joins. As in 1.4.7, repeated labels produce
+  one column with the **last** value. Generated labels for expressions such as
+  `EXTRACT` and casts can change. Select specific metadata columns rather than
+  `*`: `duckdb_columns()` now includes `tags`, `is_generated` and
+  `generation_expression`. Floating-point results at rounding ties can differ.
+- `BIGINT` and `HUGEINT` are strings in JSON. Clock times and `BIT` remain
+  text. `INTERVAL` keeps numeric `months`, `days` and `micros`, subject to
+  JavaScript number precision. Timestamps truncate to milliseconds toward zero.
+  Infinite and out-of-range dates and timestamps return JSON `null` or an empty
+  CSV field. Cast to `VARCHAR` to preserve those distinctions.
+- In JSON, `LIST` remains an array and named `STRUCT` remains an object.
+  Unnamed tuples such as `row(1, 2)` now return `[1, 2]` instead of losing all
+  but the last field. `MAP` and fixed-length `ARRAY` remain display strings;
+  quoting and nested formatting can differ. Use `CAST(... AS VARCHAR)` for
+  DuckDB's own formatting, or select individual fields for further analysis.
+
 ## Daily coverage
 
 For example, request three days of steps:
