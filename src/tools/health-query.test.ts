@@ -258,6 +258,22 @@ describe('HealthQueryTool cold table references', () => {
 });
 
 describe('HealthQueryTool output formats', () => {
+  test('keeps the last value of a repeated label without overwriting explicit aliases', async () => {
+    const query = `SELECT 1 AS x, 2 AS x, 3 AS "x:1"`;
+    expect(await tool.execute({ query })).toMatchObject({ columns: ['x', 'x:1'], rows: [[2, 3]] });
+    expect(await tool.execute({ query, format: 'csv' })).toBe('x,x:1\n2,3');
+  });
+
+  test('preserves MAP and fixed ARRAY display strings and renders infinite dates as empty CSV fields', async () => {
+    const query = `SELECT MAP(['a','b'], ['a b','x,y']) AS m, [1,NULL,3]::INT[3] AS a,
+      TIMESTAMP '-infinity' AS t, TIME_NS '01:02:03.123456789' AS clock`;
+    const values = ["{a=a b, b='x,y'}", '[1, NULL, 3]', null, '01:02:03.123456789'];
+    expect((await tool.execute({ query })).rows).toEqual([values]);
+    expect(await tool.execute({ query, format: 'csv' })).toBe(
+      `m,a,t,clock\n"{a=a b, b='x,y'}","[1, NULL, 3]",,01:02:03.123456789`
+    );
+  });
+
   test('formats dates as ISO strings and leaves SQL text unchanged', async () => {
     const result = await tool.execute({
       query: `SELECT TIMESTAMP '2026-07-27 00:30:00.123' AS sample,

@@ -1,7 +1,5 @@
-import {
-  DuckDBInstance, DuckDBIntervalValue, DuckDBTypeId, JSDuckDBValueConverter,
-  type DuckDBConnection, type DuckDBValueConverter, type JS
-} from '@duckdb/node-api';
+import { DuckDBInstance, type DuckDBConnection, type JS } from '@duckdb/node-api';
+import { readRows } from './result';
 import type { HealthDataConfig } from '../types';
 import { escapeSqlLiteral } from '../utils';
 import { referencedTables } from './query-tables';
@@ -44,23 +42,6 @@ function inspectSerializedQuery(serialized: JS): QueryInspection {
     return { status: 'validator-failure' };
   }
 }
-
-// Keep clock times human-readable and interval micros numeric on the MCP
-// wire (BigInt is serialized as a string). Recurse through lists and structs.
-const resultValue: DuckDBValueConverter<JS> = (value, type, convert) => {
-  if (value === null) return null;
-  switch (type.typeId) {
-    case DuckDBTypeId.TIME:
-    case DuckDBTypeId.TIME_TZ:
-    case DuckDBTypeId.BIT:
-      return String(value);
-    case DuckDBTypeId.INTERVAL:
-      if (value instanceof DuckDBIntervalValue) {
-        return { months: value.months, days: value.days, micros: Number(value.micros) };
-      }
-  }
-  return JSDuckDBValueConverter(value, type, convert);
-};
 
 export class HealthDataDB {
   private db: DuckDBInstance | null = null;
@@ -139,7 +120,7 @@ export class HealthDataDB {
     const conn = await this.getConnection(sessionId);
     const result = await conn.run(query);
     try {
-      return await result.convertRowObjects(resultValue);
+      return await readRows(result);
     } finally {
       result.closeSync();
     }

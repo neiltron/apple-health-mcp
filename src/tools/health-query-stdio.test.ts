@@ -256,6 +256,26 @@ describe('built MCP stdio', () => {
     }, 15_000);
   }
 
+  test('preserves clock, interval and nested result types on the JSON wire', async () => {
+    const session = startServer({});
+    try {
+      await session.initialize();
+      const result = await session.callJson('health_query', {
+        query: `SELECT 1234567890123456789::BIGINT AS n,
+          [TIME '01:02:03.004', NULL] AS times, INTERVAL '1 second' AS elapsed,
+          {'day': DATE '2025-01-01', 'bits': '101'::BIT} AS sample,
+          TIMESTAMP '1969-12-31 23:59:59.999999' AS pre_epoch, DATE 'infinity' AS unbounded,
+          row(1, 2) AS pair`
+      });
+      expect(result.rows).toEqual([[
+        '1234567890123456789', ['01:02:03.004', null], { months: 0, days: 0, micros: 1000000 },
+        { day: '2025-01-01T00:00:00.000Z', bits: '101' }, '1970-01-01T00:00:00.000Z', null, [1, 2]
+      ]]);
+    } finally {
+      await session.close();
+    }
+  }, 20_000);
+
   test('EOF drains accepted requests and exits without a signal', async () => {
     const directory = mkdtempSync(join(dataDir, 'eof-'));
     writeCsv(directory, 'HKQuantityTypeIdentifierStepCount.csv', 'startDate,unit,value', [
