@@ -45,7 +45,7 @@ beforeAll(() => {
       '--format',
       'esm',
       '--external',
-      'duckdb'
+      '@duckdb/node-api'
     ],
     { cwd: process.cwd(), stdio: 'pipe' }
   );

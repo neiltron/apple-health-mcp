@@ -5,18 +5,27 @@ const NAMED_TABLE_FUNCTIONS = new Set([
   'query_table', 'pragma_table_info', 'pragma_storage_info', 'pragma_show', 'duckdb_table_sample'
 ]);
 
+// DuckDB 2 serializes functions as named arguments. Operators such as
+// IN and COALESCE still use children. An incompatible shape must fail closed.
+function functionArgs(node: any): any[] {
+  return node.arguments.map((arg: any) => {
+    if (!arg.expression?.class) throw new Error('Invalid function argument');
+    return arg.expression;
+  });
+}
+
 // Casts and case changes around names can be peeled off for case-insensitive
 // matching. Never run the expression, or treat arbitrary inputs as names.
 function unwrapName(node: any): any {
   if (node?.class === 'CAST') return unwrapName(node.child);
   const fn = node?.function_name?.toLowerCase();
-  if (fn === 'lower' || fn === 'upper') return unwrapName(node.children[0]);
+  if (fn === 'lower' || fn === 'upper') return unwrapName(functionArgs(node)[0]);
   return node;
 }
 
 function literalString(node: any): string | undefined {
-  if (node?.class === 'CONSTANT' && node.value.type.id === 'VARCHAR' && !node.value.is_null) {
-    return node.value.value;
+  if (node?.class === 'CONSTANT' && node.literal.kind === 'STRING') {
+    return node.literal.text;
   }
   return undefined;
 }
@@ -26,12 +35,14 @@ function literalString(node: any): string | undefined {
 function staticName(node: any): string | undefined {
   const fn = node?.function_name?.toLowerCase();
   if (fn === '||' || fn === 'concat') {
-    const parts = node.children.map(staticName);
+    const parts = functionArgs(node).map(staticName);
     return parts.includes(undefined) ? undefined : parts.join('');
   }
   if (node?.type === 'OPERATOR_COALESCE') return literalString(node.children[0]);
-  if (node?.children?.length === 1) {
-    const value = literalString(node.children[0]);
+  if (fn === 'trim' || fn === 'ltrim' || fn === 'rtrim') {
+    const args = functionArgs(node);
+    if (args.length !== 1) return undefined;
+    const value = literalString(args[0]);
     if (fn === 'trim') return value?.trim();
     if (fn === 'ltrim') return value?.trimStart();
     if (fn === 'rtrim') return value?.trimEnd();
@@ -44,13 +55,16 @@ function relationNames(argument: any): string[] {
   // DuckDB also accepts bare identifiers in relation-name arguments.
   if (node?.class === 'COLUMN_REF') return [node.column_names.join('.')];
   const fn = node?.function_name?.toLowerCase();
-  if (fn === 'list_value' || fn === 'list_append') return node.children.flatMap(relationNames);
+  if (fn === 'list_value' || fn === 'list_append') return functionArgs(node).flatMap(relationNames);
   if (node?.class === 'CASE') {
-    // DuckDB serializes TRUE/FALSE as 't'/'f' cast to BOOLEAN. Don't guess
-    // at other predicates or load a broken table from an inactive branch.
+    // Only inspect literal booleans, never guess at an inactive branch.
     for (const check of node.case_checks) {
       const condition = check.when_expr;
-      if (condition.cast_type?.id !== 'BOOLEAN') return [];
+      if (condition.literal?.kind === 'BOOLEAN') {
+        if (condition.literal.text === 'true') return relationNames(check.then_expr);
+        if (condition.literal.text === 'false') continue;
+      }
+      if (!['BOOL', 'BOOLEAN', 'LOGICAL'].includes(condition.type_expr?.type_name?.toUpperCase())) return [];
       const value = literalString(condition.child);
       if (value === 't') return relationNames(check.then_expr);
       if (value !== 'f') return [];
@@ -92,7 +106,7 @@ function metadataNames(filter: any, aliases: string[]): string[] {
   // DuckDB serializes LIKE and ILIKE as ~~ and ~~*. A literal pattern
   // without SQL wildcards denotes one name; never expand a wildcard scan.
   if (filter.function_name === '~~' || filter.function_name === '~~*') {
-    const [column, pattern] = filter.children;
+    const [column, pattern] = functionArgs(filter);
     const name = literalString(unwrapName(pattern));
     return isTableName(column) && name && !/[%_]/.test(name) ? [name.toLowerCase()] : [];
   }
@@ -120,6 +134,19 @@ export function referencedTables(statement: any): ReadonlySet<string> {
   function visit(node: any, scope: Set<string>): void {
     if (!(node instanceof Object)) return;
 
+    // Fail closed on incompatible serializer shapes instead of silently
+    // accepting a query with missing function names or table references.
+    if (node.type === 'SELECT_NODE' && (!Array.isArray(node.select_list) || !node.from_table?.type)) {
+      throw new Error('Invalid SELECT node');
+    }
+    if (node.type === 'SET_OPERATION_NODE' && !Array.isArray(node.children)) {
+      throw new Error('Invalid set operation');
+    }
+    if ((node.class === 'FUNCTION' || node.class === 'WINDOW') &&
+        (!node.function_name || !Array.isArray(node.arguments))) {
+      throw new Error('Invalid function node');
+    }
+
     if (node.cte_map?.map.length) {
       // Each definition can see earlier CTEs, but can still read a physical
       // table with its own name. Only the recursive arm sees itself.
@@ -136,14 +163,17 @@ export function referencedTables(statement: any): ReadonlySet<string> {
         for (const name of metadataNames(node.where_clause, aliases)) tables.add(name);
       }
     }
-    if (node.type === 'BASE_TABLE') {
+    // Unqualified SHOW names no longer have a nested BASE_TABLE. Keep
+    // SHOW TABLES and other catalog-wide SHOW_SPECIAL operations out.
+    if (node.type === 'BASE_TABLE' ||
+        (node.type === 'SHOW_REF' && node.show_type === 'SHOW' && node.query === null)) {
       const qualifier = [node.catalog_name, node.schema_name].filter(Boolean).join('.');
       add(node.table_name.toLowerCase(), qualifier.toLowerCase(), scope);
     }
     if (node.type === 'TABLE_FUNCTION') {
       const fn = node.function.function_name.toLowerCase();
       if (NAMED_TABLE_FUNCTIONS.has(fn)) {
-        for (const literal of relationNames(node.function.children[0])) {
+        for (const literal of relationNames(functionArgs(node.function)[0])) {
           const parts = literal.toLowerCase().split('.').map(part => part.replace(/^"(.*)"$/, '$1'));
           const name = parts.pop()!;
           add(name, parts.join('.'), fn === 'query_table' ? scope : undefined);

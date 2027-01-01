@@ -1,5 +1,5 @@
 /* oxlint-disable anti-slop/no-chained-type-assertions, anti-slop/no-unknown-returns, anti-slop/require-safety-comment-for-type-assertion -- Focused partial class doubles exercise fail-closed and ordering paths without constructing unrelated native DuckDB state. */
-import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect, spyOn, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -238,6 +238,7 @@ describe('HealthQueryTool cold table references', () => {
         `FROM query_table('${heart}' || 'VariabilitySDNN')`,
         `FROM query_table(CASE WHEN TRUE THEN '${hrv}' ELSE '${heart}' END)`,
         `FROM query_table(CASE WHEN FALSE THEN '${heart}' ELSE '${hrv}' END)`,
+        `FROM query_table(CASE WHEN 't'::BOOLEAN THEN '${hrv}' ELSE '${heart}' END)`,
         `FROM query_table(upper('${hrv}'::VARCHAR))`,
         `FROM query_table(['main."${hrv}"'])`,
         `FROM pragma_table_info('${hrv}')`,
@@ -308,6 +309,7 @@ describe('HealthQueryTool output formats', () => {
 describe('HealthDataDB query inspection', () => {
   const restrictedQueries: Array<[string, string]> = [
     ['write_log in the select list', "SELECT write_log('marker')"],
+    ['write_log nested in a function argument', "SELECT concat('text', write_log('marker'))"],
     ['write_log in a filter', "SELECT 1 WHERE write_log('marker')"],
     ['write_log in a CASE expression', "SELECT CASE WHEN true THEN write_log('marker') END"],
     ['write_log in an order expression', "SELECT 1 ORDER BY write_log('marker')"],
@@ -403,32 +405,60 @@ describe('HealthDataDB query inspection', () => {
     expect(inspection).toEqual({ status: 'accepted', tables: new Set(['metric', 'x']) });
   });
 
-  test('maps parser callback errors to validator infrastructure failure', async () => {
-    const inspectionDb = Object.create(HealthDataDB.prototype) as HealthDataDB;
-    inspectionDb.getConnection = (async () => ({
-      all: (_sql: string, _query: string, callback: (error: Error | null, rows: unknown[]) => void) => {
-        callback(new Error('parser unavailable'), []);
-      }
-    })) as typeof inspectionDb.getConnection;
+  test('discovery never binds a computed query_table argument', async () => {
+    await db.run('CREATE SEQUENCE discovery_check START 1');
+    const inspection = await db.inspectQuery(
+      "FROM query_table(CASE WHEN nextval('discovery_check') = 1 THEN 'Steps' ELSE 'Heart' END)"
+    );
+    expect(inspection).toEqual({ status: 'accepted', tables: new Set() });
+    expect(await db.execute("SELECT nextval('discovery_check') AS n")).toEqual([{ n: 1n }]);
+  });
 
-    await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toMatchObject({ status: 'validator-failure' });
+  test('SHOW only discovers the targeted local table', async () => {
+    for (const sql of ['SHOW Heart', 'SHOW main.Heart', 'SHOW memory.main.Heart']) {
+      expect(await db.inspectQuery(sql)).toEqual({ status: 'accepted', tables: new Set(['heart']) });
+    }
+    for (const sql of ['SHOW other.Heart', 'SHOW TABLES', 'SHOW ALL TABLES']) {
+      expect(await db.inspectQuery(sql)).toEqual({ status: 'accepted', tables: new Set() });
+    }
+  });
+
+  test('maps parser errors to validator infrastructure failure', async () => {
+    const conn = await db.getConnection();
+    const run = spyOn(conn, 'run').mockRejectedValue(new Error('parser unavailable'));
+    try {
+      await expect(db.inspectQuery('SELECT 1')).resolves.toEqual({ status: 'validator-failure' });
+      expect(run).toHaveBeenCalledWith('SELECT json_serialize_sql(?::VARCHAR) AS ast', ['SELECT 1']);
+    } finally {
+      run.mockRestore();
+    }
   });
 
   test('maps missing and malformed serialized ASTs to validator infrastructure failure', async () => {
     const malformedAsts = [
       undefined, '{not-json', '{"error":false}',
-      '{"statements":[{}]}', '{"error":"false","statements":[{}]}', '{"error":false,"statements":[{}]}'
+      '{"statements":[{}]}', '{"error":"false","statements":[{}]}', '{"error":false,"statements":[{}]}',
+      '{"error":false,"statements":[{"node":{"type":"SELECT_NODE"}}]}',
+      '{"error":false,"statements":[{"node":{"type":"UNKNOWN_NODE","cte_map":{"map":[]}}}]}',
+      JSON.stringify({ error: false, statements: [{ node: {
+        type: 'SELECT_NODE', cte_map: { map: [] }, select_list: [{ class: 'STAR' }],
+        from_table: { type: 'TABLE_FUNCTION', function: { class: 'FUNCTION', function_name: 'query_table', children: [] } }
+      } }] })
     ];
-
-    for (const ast of malformedAsts) {
-      const inspectionDb = Object.create(HealthDataDB.prototype) as HealthDataDB;
-      inspectionDb.getConnection = (async () => ({
-        all: (_sql: string, _query: string, callback: (error: Error | null, rows: unknown[] | undefined) => void) => {
-          callback(null, ast === undefined ? undefined : [{ ast }]);
-        }
-      })) as typeof inspectionDb.getConnection;
-
-      await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toMatchObject({ status: 'validator-failure' });
+    const conn = await db.getConnection();
+    const reader = await conn.run('SELECT 1');
+    const run = spyOn(conn, 'run').mockResolvedValue(reader);
+    const read = spyOn(reader, 'getRowObjectsJS');
+    try {
+      for (const ast of malformedAsts) {
+        read.mockResolvedValueOnce(ast === undefined ? [] : [{ ast }]);
+        await expect(db.inspectQuery('SELECT 1')).resolves.toEqual({ status: 'validator-failure' });
+      }
+      expect(read).toHaveBeenCalledTimes(malformedAsts.length);
+    } finally {
+      read.mockRestore();
+      run.mockRestore();
+      reader.closeSync();
     }
   });
 });

@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect, spyOn, beforeAll, afterAll } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,12 +18,76 @@ afterAll(async () => {
   await db.close();
 });
 
+test('preserves clock time, interval, nested and numeric result types', async () => {
+  const rows = await db.execute(`SELECT
+    TIME '05:06:07.123456' AS clock, TIMETZ '03:30:00+02' AS zoned,
+    INTERVAL '1 month 2 days 3 seconds' AS duration, [TIME '02:03:00', NULL] AS times,
+    1234567890123456789::BIGINT AS n, 123.456::DECIMAL(9,3) AS amount,
+    '101'::BIT AS bits, {'sample': TIMESTAMP '2020-01-01 04:00:00.123456'} AS nested`);
+  expect(rows).toEqual([{
+    clock: '05:06:07.123456', zoned: '03:30:00+02',
+    duration: { months: 1, days: 2, micros: 3000000 }, times: ['02:03:00', null],
+    n: 1234567890123456789n, amount: 123.456, bits: '101',
+    nested: { sample: new Date('2020-01-01T04:00:00.123Z') }
+  }]);
+});
+
+describe('HealthDataDB connections', () => {
+  test('concurrent first use shares one locked connection and keeps each result separate', async () => {
+    const id = 'concurrent';
+    const connections = await Promise.all(Array.from({ length: 10 }, () => db.getConnection(id)));
+    expect(new Set(connections).size).toBe(1);
+    await Promise.all(connections.map(async (_, i) => {
+      const [inspection, rows] = await Promise.all([
+        db.inspectQuery(`FROM query_table('Table${i}')`, id),
+        db.execute(`SELECT ${i} AS n, current_setting('lock_configuration') AS locked`, id)
+      ]);
+      expect(inspection).toEqual({ status: 'accepted', tables: new Set([`table${i}`]) });
+      expect(rows).toEqual([{ n: i, locked: true }]);
+    }));
+    await db.releaseConnection(id);
+    expect(await db.getConnection(id)).not.toBe(connections[0]);
+  });
+
+  test('a failed result read still closes the native result', async () => {
+    const conn = await db.getConnection();
+    const result = await conn.run('SELECT 1');
+    const run = spyOn(conn, 'run').mockResolvedValueOnce(result);
+    const close = spyOn(result, 'closeSync');
+    const fetch = spyOn(result, 'fetchChunk').mockRejectedValueOnce(new Error('read failed'));
+    try {
+      await expect(db.execute('SELECT 1')).rejects.toThrow('read failed');
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      fetch.mockRestore();
+      close.mockRestore();
+      run.mockRestore();
+      result.closeSync();
+    }
+  });
+});
+
 describe('HealthDataDB settings', () => {
   test('gives the temporary directory zero capacity so health rows cannot spill to disk', async () => {
     const result = await db.execute(
       `SELECT current_setting('max_temp_directory_size') as max_temp_directory_size`
     );
     expect(String(result[0].max_temp_directory_size)).toBe('0 bytes');
+  });
+
+  test('no implicit working-directory access when no export is connected', async () => {
+    const unconfigured = new HealthDataDB({ dataDir: '' });
+    try {
+      await unconfigured.initialize();
+      const locked = await unconfigured.execute(`SELECT
+        current_setting('allowed_directories') AS dirs,
+        current_setting('temp_directory') AS temp,
+        current_setting('lock_configuration') AS locked,
+        current_setting('enable_external_access') AS external_access`, 'another');
+      expect(locked).toEqual([{ dirs: [], temp: '', locked: true, external_access: false }]);
+    } finally {
+      await unconfigured.close();
+    }
   });
 
   test('applies the configured memory limit', async () => {
