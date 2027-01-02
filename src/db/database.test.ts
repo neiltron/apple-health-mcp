@@ -32,7 +32,32 @@ test('preserves clock time, interval, nested and numeric result types', async ()
   }]);
 });
 
+test('rejects lossy STRUCT field conversion but keeps top-level aliases and explicit casts', async () => {
+  for (const expr of [
+    `{'__proto__': 1}`, `{'outer': [{'__proto__': {'a': 2}}]}`, `MAP(['a'], [{'__proto__': 1}])`
+  ]) {
+    await expect(db.execute(`SELECT ${expr} AS sample`)).rejects.toThrow('STRUCT field named __proto__');
+  }
+  expect(await db.execute(`SELECT 1 AS "__proto__", CAST({'__proto__': 2} AS VARCHAR) AS s`))
+    .toEqual([{ ['__proto__']: 1, s: "{'__proto__': 2}" }]);
+});
+
 describe('HealthDataDB connections', () => {
+  test('duplicate initialization cannot replace the database or split named connections', async () => {
+    const once = new HealthDataDB({ dataDir: '' });
+    try {
+      const first = once.initialize();
+      await expect(once.initialize()).rejects.toThrow('initialization already started');
+      await first;
+      await once.run('CREATE TABLE shared AS SELECT 7 AS n', 'named');
+      await expect(once.initialize()).rejects.toThrow('initialization already started');
+      expect(await once.execute('FROM shared')).toEqual([{ n: 7 }]);
+      expect(await once.execute('FROM shared', 'named')).toEqual([{ n: 7 }]);
+    } finally {
+      await once.close();
+    }
+  });
+
   test('concurrent first use shares one locked connection and keeps each result separate', async () => {
     const id = 'concurrent';
     const connections = await Promise.all(Array.from({ length: 10 }, () => db.getConnection(id)));

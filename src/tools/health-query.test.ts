@@ -179,6 +179,40 @@ describe('HealthQueryTool cold table references', () => {
     await coldDb.close();
   });
 
+  const steps = 'HKQuantityTypeIdentifierStepCount';
+  const shadow = `WITH ${steps} AS (SELECT 7 AS shadow)`;
+
+  test('direct SHOW targets the cold physical table; query forms describe the same-name CTE', async () => {
+    writeCsv(dir, `${steps}.csv`, 'startDate,unit,value', ['2020-01-01 12:00:00 +0000,count,350']);
+    await catalog.initialize();
+    for (const prefix of ['DESCRIBE', 'SHOW TABLE']) {
+      const query = `${shadow} SELECT column_name FROM (${prefix} ${steps})`;
+      expect((await queries.execute({ query })).rows).toEqual([['shadow']]);
+      expect(catalog.getLoadedTables()).toEqual([]);
+    }
+    const query = `${shadow} SELECT column_name FROM (SHOW ${steps})`;
+    expect((await queries.execute({ query })).rows).toContainEqual(['value']);
+    expect(catalog.getLoadedTables()).toEqual([steps.toLowerCase()]);
+    for (const source of [`main.${steps}`, `query_table('memory.main.${steps}')`]) {
+      await tables.unloadTable(steps.toLowerCase());
+      const result = await queries.execute({ query: `${shadow} SELECT value FROM ${source}` });
+      expect(result.rows).toEqual([[350]]);
+      expect(catalog.getLoadedTables()).toEqual([steps.toLowerCase()]);
+    }
+  });
+
+  test('query_table with a main prefix uses the CTE, not a malformed same-name CSV', async () => {
+    writeCsv(dir, `${steps}.csv`, 'unit,value', ['count,350']);
+    await catalog.initialize();
+    for (const argument of [
+      `'main.${steps}'`, `'"main"."${steps}"'`, `main.${steps}`, `['MAIN."${steps}"']`
+    ]) {
+      const query = `${shadow} FROM query_table(${argument})`;
+      expect((await queries.execute({ query })).rows).toEqual([[7]]);
+      expect(catalog.getLoadedTables()).toEqual([]);
+    }
+  });
+
   test('targeted metadata filters discover cold tables without loading other names', async () => {
     const name = hrv.toLowerCase();
     const cases: Array<[string, number]> = [
@@ -451,15 +485,23 @@ describe('HealthDataDB query inspection', () => {
   });
 
   test('maps missing and malformed serialized ASTs to validator infrastructure failure', async () => {
+    const select = {
+      type: 'SELECT_NODE', cte_map: { map: [] }, select_list: [{ class: 'STAR' }], from_table: { type: 'EMPTY' }
+    };
     const malformedAsts = [
       undefined, '{not-json', '{"error":false}',
       '{"statements":[{}]}', '{"error":"false","statements":[{}]}', '{"error":false,"statements":[{}]}',
       '{"error":false,"statements":[{"node":{"type":"SELECT_NODE"}}]}',
       '{"error":false,"statements":[{"node":{"type":"UNKNOWN_NODE","cte_map":{"map":[]}}}]}',
-      JSON.stringify({ error: false, statements: [{ node: {
-        type: 'SELECT_NODE', cte_map: { map: [] }, select_list: [{ class: 'STAR' }],
-        from_table: { type: 'TABLE_FUNCTION', function: { class: 'FUNCTION', function_name: 'query_table', children: [] } }
-      } }] })
+      ...[
+        { ...select, from_table: {
+          type: 'TABLE_FUNCTION', function: { class: 'FUNCTION', function_name: 'query_table', children: [] }
+        } },
+        { ...select, select_list: [{ class: 'FUNCTION', function_name: 'concat', arguments: [{}] }] },
+        { ...select, select_list: [{ class: 'FUNCTION', function_name: 123, arguments: [] }] },
+        { ...select, from_table: { type: 'SHOW_REF', show_type: 'SHOW', table_name: 'Steps' } },
+        { type: 'SET_OPERATION_NODE', cte_map: { map: [] }, children: [] }
+      ].map(node => JSON.stringify({ error: false, statements: [{ node }] }))
     ];
     const conn = await db.getConnection();
     const reader = await conn.run('SELECT 1');

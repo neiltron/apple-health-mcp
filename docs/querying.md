@@ -157,6 +157,10 @@ usual report without coverage. Sleep and workouts are unchanged.
   but the last field. `MAP` and fixed-length `ARRAY` remain display strings;
   quoting and nested formatting can differ. Use `CAST(... AS VARCHAR)` for
   DuckDB's own formatting, or select individual fields for further analysis.
+- The native binding cannot reliably return a `STRUCT` field named `__proto__`.
+  Results declaring such a field, even nested, are rejected rather than silently
+  dropping it. Rename the field or cast the struct to `VARCHAR` in SQL. This
+  limitation does not apply to top-level column aliases.
 
 ## Daily coverage
 

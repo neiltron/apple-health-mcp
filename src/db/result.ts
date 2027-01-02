@@ -3,7 +3,7 @@ import {
   DuckDBTimestampMillisecondsValue, DuckDBTimestampNanosecondsValue, DuckDBTimestampSecondsValue,
   DuckDBTimestampTZNanosecondsValue, DuckDBTimestampTZValue, DuckDBTimestampValue,
   DuckDBTypeId, JSDuckDBValueConverter,
-  type DuckDBResult, type DuckDBValue, type DuckDBValueConverter, type JS
+  type DuckDBResult, type DuckDBType, type DuckDBValue, type DuckDBValueConverter, type JS
 } from '@duckdb/node-api';
 
 // The legacy binding returned Invalid Date (JSON null) outside the JS range.
@@ -64,7 +64,33 @@ const resultValue: DuckDBValueConverter<JS> = (value, type, convert) => {
   return JSDuckDBValueConverter(value, type, convert);
 };
 
+// Neo assigns struct entries to a plain object before invoking our converter.
+// A field named __proto__ is already lost at that point, even inside a list
+// or a display-only MAP. Check the declared types before reading any rows.
+function checkStructFields(type: DuckDBType): void {
+  switch (type.typeId) {
+    case DuckDBTypeId.STRUCT:
+      if (type.entryNames.includes('__proto__')) {
+        throw new Error('Cannot return a STRUCT field named __proto__; rename it or use CAST AS VARCHAR');
+      }
+      type.entryTypes.forEach(checkStructFields);
+      break;
+    case DuckDBTypeId.UNION:
+      type.memberTypes.forEach(checkStructFields);
+      break;
+    case DuckDBTypeId.MAP:
+      checkStructFields(type.keyType);
+      checkStructFields(type.valueType);
+      break;
+    case DuckDBTypeId.LIST:
+    case DuckDBTypeId.ARRAY:
+      checkStructFields(type.valueType);
+      break;
+  }
+}
+
 export async function readRows(result: DuckDBResult) {
+  result.columnTypes().forEach(checkStructFields);
   const names = result.columnNames();
   // Preserve the existing join/CSV contract: identical labels occupy one
   // column, with the last value. Neo would invent suffixes like x:1, which

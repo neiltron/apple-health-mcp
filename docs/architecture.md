@@ -84,6 +84,11 @@ and loads only exact matches (`ensureTablesForQuery`). A query for
 `HKQuantityTypeIdentifierHeartRate`, even if the shorter name also appears in
 a comment, alias, or ordinary string literal.
 
+In DuckDB 2, a direct `SHOW X` targets the physical table even inside a query
+with a CTE named `X`; `DESCRIBE X` and `SHOW TABLE X` use that CTE. Likewise,
+`query_table('main.X')` can resolve to the CTE, whereas `FROM main.X` and
+`query_table('memory.main.X')` target the physical table.
+
 For `query_table` and functions such as `pragma_table_info`, prefer literal
 names or bare identifiers. `query_table` also accepts lists, including
 `list_append`. The loader looks through casts, `lower` and `upper` for

@@ -125,8 +125,7 @@ function metadataNames(filter: any, aliases: string[]): string[] {
 export function referencedTables(statement: any): ReadonlySet<string> {
   const tables = new Set<string>();
 
-  function add(name: string, qualifier: string, scope?: ReadonlySet<string>): void {
-    if (!qualifier && scope?.has(name)) return;
+  function add(name: string, qualifier: string): void {
     // Imported tables live in the in-memory database's default schema.
     if (['', 'main', 'memory', 'memory.main'].includes(qualifier)) tables.add(name);
   }
@@ -139,12 +138,15 @@ export function referencedTables(statement: any): ReadonlySet<string> {
     if (node.type === 'SELECT_NODE' && (!Array.isArray(node.select_list) || !node.from_table?.type)) {
       throw new Error('Invalid SELECT node');
     }
-    if (node.type === 'SET_OPERATION_NODE' && !Array.isArray(node.children)) {
+    if (node.type === 'SET_OPERATION_NODE' && (!Array.isArray(node.children) || node.children.length < 2)) {
       throw new Error('Invalid set operation');
     }
-    if ((node.class === 'FUNCTION' || node.class === 'WINDOW') &&
-        (!node.function_name || !Array.isArray(node.arguments))) {
-      throw new Error('Invalid function node');
+    if (node.type === 'SHOW_REF' && node.query !== null && !node.query?.type) {
+      throw new Error('Invalid SHOW query');
+    }
+    if (node.class === 'FUNCTION' || node.class === 'WINDOW') {
+      if (!node.function_name) throw new Error('Missing function name');
+      functionArgs(node);
     }
 
     if (node.cte_map?.map.length) {
@@ -163,12 +165,14 @@ export function referencedTables(statement: any): ReadonlySet<string> {
         for (const name of metadataNames(node.where_clause, aliases)) tables.add(name);
       }
     }
-    // Unqualified SHOW names no longer have a nested BASE_TABLE. Keep
-    // SHOW TABLES and other catalog-wide SHOW_SPECIAL operations out.
+    // In DuckDB 2 a direct SHOW X looks up a physical table even under a
+    // CTE named X. DESCRIBE X and SHOW TABLE X have a nested BASE_TABLE
+    // instead, so normal CTE shadowing applies when visiting that query.
     if (node.type === 'BASE_TABLE' ||
         (node.type === 'SHOW_REF' && node.show_type === 'SHOW' && node.query === null)) {
       const qualifier = [node.catalog_name, node.schema_name].filter(Boolean).join('.');
-      add(node.table_name.toLowerCase(), qualifier.toLowerCase(), scope);
+      const name = node.table_name.toLowerCase();
+      if (node.type === 'SHOW_REF' || qualifier || !scope.has(name)) add(name, qualifier.toLowerCase());
     }
     if (node.type === 'TABLE_FUNCTION') {
       const fn = node.function.function_name.toLowerCase();
@@ -176,7 +180,11 @@ export function referencedTables(statement: any): ReadonlySet<string> {
         for (const literal of relationNames(functionArgs(node.function)[0])) {
           const parts = literal.toLowerCase().split('.').map(part => part.replace(/^"(.*)"$/, '$1'));
           const name = parts.pop()!;
-          add(name, parts.join('.'), fn === 'query_table' ? scope : undefined);
+          const qualifier = parts.join('.');
+          // query_table('main.X') can bind CTE X, unlike FROM main.X or
+          // query_table('memory.main.X'). Check each list entry separately.
+          if (fn === 'query_table' && (!qualifier || qualifier === 'main') && scope.has(name)) continue;
+          add(name, qualifier);
         }
       }
     }

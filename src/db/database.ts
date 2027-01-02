@@ -25,8 +25,9 @@ function inspectSerializedQuery(serialized: JS): QueryInspection {
   let restricted = false;
   try {
     const ast = JSON.parse(String(serialized), (key, value) => {
-      if (key === 'function_name' && RESTRICTED_QUERY_FUNCTIONS.has(String(value).toLowerCase())) {
-        restricted = true;
+      if (key === 'function_name') {
+        if (!value || value !== String(value)) throw new Error('Invalid function name');
+        if (RESTRICTED_QUERY_FUNCTIONS.has(value.toLowerCase())) restricted = true;
       }
       return value;
     });
@@ -45,6 +46,7 @@ function inspectSerializedQuery(serialized: JS): QueryInspection {
 
 export class HealthDataDB {
   private db: DuckDBInstance | null = null;
+  private started = false;
   private connections: Map<string, Promise<DuckDBConnection>> = new Map();
   private dataDir: string;
   private maxMemoryMB: number;
@@ -58,6 +60,11 @@ export class HealthDataDB {
   }
 
   async initialize(): Promise<void> {
+    // One database per wrapper. Guard before awaiting native creation so a
+    // second call can't replace the instance under existing connections.
+    if (this.started) throw new Error('Database initialization already started');
+    this.started = true;
+
     // Limit file access to the health data directory. Also disable external
     // access and lock these settings. The data directory stays readable and
     // writable so the importer can read CSV files. DuckDB can still load a
