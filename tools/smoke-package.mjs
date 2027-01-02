@@ -47,7 +47,8 @@ function launch(configured) {
   const [engine, dirs, ...rest] = rows[0];
   assert.equal(engine, 'v2.0.1');
   // No implicit cwd/.tmp, even when a data directory is configured.
-  assert.deepEqual(dirs.map(dir => resolve(dir)), configured ? [data] : []);
+  // Windows may report the same directory via its short or expanded name.
+  assert.deepEqual(dirs.map(dir => realpathSync.native(dir)), configured ? [realpathSync.native(data)] : []);
   assert.deepEqual(rest, ['', '0 bytes', true, false, ...(configured ? [350] : [])]);
 }
 
