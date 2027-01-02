@@ -38,12 +38,12 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22.22.2'
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run build
-      - name: Launch the packaged server without dependency install scripts
+      - name: Launch the packaged bin with npm 12 defaults
         shell: bash
         run: |
           npm pack --ignore-scripts
-          npm install --prefix "$RUNNER_TEMP/smoke" --ignore-scripts --no-audit --no-fund ./*.tgz
-          node tools/smoke-package.mjs "$RUNNER_TEMP/smoke/node_modules/@neiltron/apple-health-mcp/dist/server.js"
+          npm install --prefix "$RUNNER_TEMP/cli" --ignore-scripts --no-audit --no-fund npm@12.2.3
+          node tools/smoke-package.mjs "$RUNNER_TEMP/cli/node_modules/npm/bin/npx-cli.js" ./*.tgz
