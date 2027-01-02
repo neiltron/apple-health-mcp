@@ -612,6 +612,19 @@ describe('built MCP stdio', () => {
         const rows = [['2026-07-27T00:30:00.123Z', '2026-07-27T00:00:00.000Z', 'say "hi",\nnext', '42', null]];
         expect(JSON.parse(texts.json).rows).toEqual(rows);
         expect(JSON.parse(texts.summary).sampleRows).toEqual(rows);
+
+        const instant = `TIMESTAMPTZ '2025-01-01 04:00:00.123456-05'`;
+        const nested = `SELECT [${instant}]::TIMESTAMPTZ[1] AS fixed,
+          MAP(['t'], [[${instant}]]) AS mapped, [${instant}] AS times`;
+        const fixed = '[2025-01-01 09:00:00.123456+00]';
+        const mapped = "{t=['2025-01-01 09:00:00.123456+00']}";
+        const iso = '2025-01-01T09:00:00.123Z';
+        const json = await session.callJson('health_query', { query: nested });
+        expect(json.rows).toEqual([[fixed, mapped, [iso]]]);
+        const csv = await session.request('tools/call', {
+          name: 'health_query', arguments: { query: nested, format: 'csv' }
+        });
+        expect(toolText(csv)).toBe(`fixed,mapped,times\n${fixed},${mapped},${iso}`);
       } finally {
         await session.close();
       }

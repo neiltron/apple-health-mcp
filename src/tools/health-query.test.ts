@@ -205,7 +205,8 @@ describe('HealthQueryTool cold table references', () => {
     writeCsv(dir, `${steps}.csv`, 'unit,value', ['count,350']);
     await catalog.initialize();
     for (const argument of [
-      `'main.${steps}'`, `'"main"."${steps}"'`, `main.${steps}`, `['MAIN."${steps}"']`
+      `'main.${steps}'`, `'"main"."${steps}"'`, `main.${steps}`, `['MAIN."${steps}"']`,
+      `CASE WHEN 'true'::BOOLEAN THEN 'main.${steps}' ELSE '${heart}' END`
     ]) {
       const query = `${shadow} FROM query_table(${argument})`;
       expect((await queries.execute({ query })).rows).toEqual([[7]]);
@@ -273,6 +274,8 @@ describe('HealthQueryTool cold table references', () => {
         `FROM query_table(CASE WHEN TRUE THEN '${hrv}' ELSE '${heart}' END)`,
         `FROM query_table(CASE WHEN FALSE THEN '${heart}' ELSE '${hrv}' END)`,
         `FROM query_table(CASE WHEN 't'::BOOLEAN THEN '${hrv}' ELSE '${heart}' END)`,
+        `FROM query_table(CASE WHEN 'true'::BOOLEAN THEN '${hrv}' ELSE '${heart}' END)`,
+        `FROM query_table(CASE WHEN 'false'::BOOLEAN THEN '${heart}' ELSE '${hrv}' END)`,
         `FROM query_table(upper('${hrv}'::VARCHAR))`,
         `FROM query_table(['main."${hrv}"'])`,
         `FROM pragma_table_info('${hrv}')`,
@@ -306,6 +309,26 @@ describe('HealthQueryTool output formats', () => {
     expect(await tool.execute({ query, format: 'csv' })).toBe(
       `m,a,t,clock\n"{a=a b, b='x,y'}","[1, NULL, 3]",,01:02:03.123456789`
     );
+  });
+
+  test('matches legacy composite wire text, including unquoted fixed ARRAY elements', async () => {
+    const query = String.raw`SELECT ['a,b','NULL',NULL,'','o''brien','a\b']::VARCHAR[6] AS fixed,
+      MAP(['k'], [['raw','NULL',NULL,'a\b','c\,d']]) AS lists,
+      MAP(['k'], [{'a': 'x,y', 'b': 'text'}]) AS structs,
+      MAP(['k'], [row('a''b', 1::DOUBLE)]) AS tuples`;
+    const values = [
+      String.raw`[a,b, NULL, NULL, , o'brien, a\b]`, String.raw`{k=[raw, 'NULL', NULL, a\b, 'c\\,d']}`,
+      "{k={'a': 'x,y', 'b': text}}", String.raw`{k=('a\'b', 1.0)}`
+    ];
+    expect((await tool.execute({ query })).rows).toEqual([values]);
+    expect(await tool.execute({ query, format: 'csv' })).toBe(`fixed,lists,structs,tuples\n"${values.join('","')}"`);
+  });
+
+  test('returns nested VARIANT as display text in both JSON and CSV', async () => {
+    const query = `SELECT {'a': [1, 2], 'b': 'text', 'c': 'a,b'}::VARIANT AS v, 123::VARIANT AS n`;
+    const text = "{'a': [1, 2], 'b': text, 'c': 'a,b'}";
+    expect((await tool.execute({ query })).rows).toEqual([[text, '123']]);
+    expect(await tool.execute({ query, format: 'csv' })).toBe(`v,n\n"${text}",123`);
   });
 
   test('formats dates as ISO strings and leaves SQL text unchanged', async () => {
@@ -497,6 +520,8 @@ describe('HealthDataDB query inspection', () => {
         { ...select, from_table: {
           type: 'TABLE_FUNCTION', function: { class: 'FUNCTION', function_name: 'query_table', children: [] }
         } },
+        { ...select, select_list: [] },
+        { ...select, select_list: [{ class: 'CONSTANT', literal: { kind: 'STRING' } }] },
         { ...select, select_list: [{ class: 'FUNCTION', function_name: 'concat', arguments: [{}] }] },
         { ...select, select_list: [{ class: 'FUNCTION', function_name: 123, arguments: [] }] },
         { ...select, from_table: { type: 'SHOW_REF', show_type: 'SHOW', table_name: 'Steps' } },

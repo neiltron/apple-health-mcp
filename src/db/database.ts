@@ -166,9 +166,10 @@ export class HealthDataDB {
     const db = this.db;
     this.db = null;
     try {
-      for (const sessionId of this.connections.keys()) {
-        await this.releaseConnection(sessionId);
-      }
+      const releases = Array.from(this.connections.keys(), id => this.releaseConnection(id));
+      const results = await Promise.allSettled(releases);
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
     } finally {
       db?.closeSync();
     }

@@ -97,8 +97,9 @@ case-insensitive matching. It recognizes literal strings joined by `||` or
 with a string literal first. It matches complete names, not fragments or
 fallbacks that might name an unrelated table.
 
-Only literal `TRUE` or `FALSE` selects a `CASE` arm during discovery. The
-loader does not run SQL to resolve names or load every possible branch.
+A `CASE` arm is selected only for literal booleans (`TRUE`, `FALSE`, or a
+cast of `'t'`, `'f'`, `'true'` or `'false'` to boolean). The loader does not
+run SQL to resolve names or load every possible branch.
 Computed predicates such as `WHEN 1=1` and more complex expressions may
 require the table to be loaded already.
 

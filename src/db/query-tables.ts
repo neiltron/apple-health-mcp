@@ -65,9 +65,9 @@ function relationNames(argument: any): string[] {
         if (condition.literal.text === 'false') continue;
       }
       if (!['BOOL', 'BOOLEAN', 'LOGICAL'].includes(condition.type_expr?.type_name?.toUpperCase())) return [];
-      const value = literalString(condition.child);
-      if (value === 't') return relationNames(check.then_expr);
-      if (value !== 'f') return [];
+      const value = literalString(condition.child)?.toLowerCase();
+      if (value === 't' || value === 'true') return relationNames(check.then_expr);
+      if (value !== 'f' && value !== 'false') return [];
     }
     return relationNames(node.else_expr);
   }
@@ -135,11 +135,15 @@ export function referencedTables(statement: any): ReadonlySet<string> {
 
     // Fail closed on incompatible serializer shapes instead of silently
     // accepting a query with missing function names or table references.
-    if (node.type === 'SELECT_NODE' && (!Array.isArray(node.select_list) || !node.from_table?.type)) {
+    if (node.type === 'SELECT_NODE' &&
+        (!Array.isArray(node.select_list) || !node.select_list.length || !node.from_table?.type)) {
       throw new Error('Invalid SELECT node');
     }
     if (node.type === 'SET_OPERATION_NODE' && (!Array.isArray(node.children) || node.children.length < 2)) {
       throw new Error('Invalid set operation');
+    }
+    if (node.literal?.kind === 'STRING' && node.literal.text !== String(node.literal.text)) {
+      throw new Error('Invalid string literal');
     }
     if (node.type === 'SHOW_REF' && node.query !== null && !node.query?.type) {
       throw new Error('Invalid SHOW query');

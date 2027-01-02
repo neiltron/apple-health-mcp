@@ -44,11 +44,11 @@ the same command, arguments, environment, and `stdio` transport.
 Existing `stdio` configurations using `HEALTH_DATA_DIR` need no changes.
 If your setup works, leave it as is.
 
-**DuckDB 2:** This source tree uses a prebuilt native binding that doesn't
-need dependency install scripts. The published 1.4.7 package still uses the
-old driver: a fresh `npx` launch on macOS arm64 with Node.js 24.24 failed
-with npm 12.2.3 (missing `duckdb.node`) but worked with npm 11.21.3. Even
-pinning the version you already use can trigger a fresh install.
+**DuckDB 2:** Builds using DuckDB 2 install a prebuilt native binding without
+dependency install scripts. Version 1.4.7 uses the old driver: a fresh `npx`
+launch on macOS arm64 with Node.js 24.24 failed with npm 12.2.3 (missing
+`duckdb.node`) but worked with npm 11.21.3. Even pinning the version you
+already use can trigger a fresh install.
 
 If you automate queries, use explicit column names and unique aliases.
 DuckDB 2 can change generated column labels, metadata columns and rounding

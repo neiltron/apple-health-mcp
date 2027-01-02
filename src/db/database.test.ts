@@ -74,6 +74,27 @@ describe('HealthDataDB connections', () => {
     expect(await db.getConnection(id)).not.toBe(connections[0]);
   });
 
+  test('shutdown releases other connections even if one close reports a failure', async () => {
+    const local = new HealthDataDB({ dataDir: '' });
+    await local.initialize();
+    const first = await local.getConnection();
+    const second = await local.getConnection('second');
+    const close = first.closeSync.bind(first);
+    const failed = spyOn(first, 'closeSync').mockImplementationOnce(() => {
+      close();
+      throw new Error('close failed');
+    });
+    const released = spyOn(second, 'closeSync');
+    try {
+      await expect(local.close()).rejects.toThrow('close failed');
+      expect(released).toHaveBeenCalledTimes(1);
+    } finally {
+      failed.mockRestore();
+      released.mockRestore();
+      await local.close();
+    }
+  });
+
   test('a failed result read still closes the native result', async () => {
     const conn = await db.getConnection();
     const result = await conn.run('SELECT 1');

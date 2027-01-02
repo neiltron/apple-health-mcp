@@ -1,5 +1,6 @@
 import {
-  DuckDBArrayValue, DuckDBDateValue, DuckDBIntervalValue, DuckDBMapValue,
+  DuckDBArrayValue, DuckDBDateValue, DuckDBIntervalValue, DuckDBListValue, DuckDBMapValue,
+  DuckDBStructValue, DuckDBTupleValue, DuckDBUnionValue, DuckDBVariantValue,
   DuckDBTimestampMillisecondsValue, DuckDBTimestampNanosecondsValue, DuckDBTimestampSecondsValue,
   DuckDBTimestampTZNanosecondsValue, DuckDBTimestampTZValue, DuckDBTimestampValue,
   DuckDBTypeId, JSDuckDBValueConverter,
@@ -13,25 +14,59 @@ function dateOrNull(millis: number): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
-// Keep the display-string representation for MAP and fixed ARRAY. Neo's
-// default MAP conversion renders as [object Object] in CSV. These are display
-// values, not a serialization format; CAST AS VARCHAR for engine formatting.
-function display(value: DuckDBValue): string {
-  if (value === null) return 'NULL';
-  if (value instanceof DuckDBArrayValue) return `[${value.items.map(display).join(', ')}]`;
-  if (value instanceof DuckDBMapValue) {
-    return `{${value.entries.map(({ key, value }) => `${mapPart(key)}=${mapPart(value)}`).join(', ')}}`;
-  }
-  return String(value);
+function quotePart(text: string): string {
+  return `'${text.replace(/['\\]/g, '\\$&')}'`;
 }
 
-function mapPart(value: DuckDBValue): string {
-  const text = display(value);
-  if (value === null || value instanceof DuckDBMapValue || value instanceof DuckDBArrayValue) return text;
-  if (!text || /^null$|^\s|\s$|["'(),:=[\]{}]/i.test(text)) {
-    return `'${text.replace(/['\\]/g, '\\$&')}'`;
+// Reproduce the legacy binding's text for display-only types. Quote scalar
+// parts of a composite, never the entire nested list, map, struct or tuple.
+function display(value: DuckDBValue, type?: DuckDBType, nested = false): string {
+  if (value === null) return 'NULL';
+  if (value instanceof DuckDBVariantValue) return display(value.value, value.type, nested);
+  if (value instanceof DuckDBUnionValue) {
+    const member = type?.typeId === DuckDBTypeId.UNION ? type.memberTypeForTag(value.tag) : undefined;
+    return display(value.value, member, nested);
   }
-  return text;
+  if (value instanceof DuckDBArrayValue || value instanceof DuckDBListValue) {
+    const item = type?.typeId === DuckDBTypeId.ARRAY || type?.typeId === DuckDBTypeId.LIST ? type.valueType : undefined;
+    // Legacy fixed ARRAY display, unlike LIST, did not quote scalar elements.
+    const quote = value instanceof DuckDBListValue;
+    return `[${value.items.map(v => display(v, item, quote)).join(', ')}]`;
+  }
+  if (value instanceof DuckDBMapValue && type?.typeId === DuckDBTypeId.MAP) {
+    const entries = value.entries.map(({ key, value }) =>
+      `${display(key, type.keyType, true)}=${display(value, type.valueType, true)}`);
+    return `{${entries.join(', ')}}`;
+  }
+  if (value instanceof DuckDBTupleValue && type?.typeId === DuckDBTypeId.STRUCT) {
+    return `(${value.items.map((v, i) => display(v, type.entryTypes[i], true)).join(', ')})`;
+  }
+  if (value instanceof DuckDBStructValue && type?.typeId === DuckDBTypeId.STRUCT) {
+    const fields = type.entryNames.map((name, i) =>
+      `${quotePart(name)}: ${display(value.entries[name], type.entryTypes[i], true)}`);
+    return `{${fields.join(', ')}}`;
+  }
+  const text = scalarText(value, type);
+  return nested && (!text || /^null$|^\s|\s$|["'(),:=[\]{}]/i.test(text)) ? quotePart(text) : text;
+}
+
+function scalarText(value: DuckDBValue, type?: DuckDBType): string {
+  // Neo's TIMESTAMPTZ.toString uses the host's current offset. Format the
+  // same epoch value in UTC without changing process-wide driver settings.
+  if (value instanceof DuckDBTimestampTZValue && value.isFinite) {
+    return `${new DuckDBTimestampValue(value.micros)}+00`;
+  }
+  if (value instanceof DuckDBTimestampTZNanosecondsValue && value.isFinite) {
+    return `${new DuckDBTimestampNanosecondsValue(value.nanos)}+00`;
+  }
+  if (type?.typeId === DuckDBTypeId.DOUBLE || type?.typeId === DuckDBTypeId.FLOAT) {
+    if (Number.isNaN(value)) return 'nan';
+    if (value === Infinity) return 'inf';
+    if (value === -Infinity) return '-inf';
+    if (Object.is(value, -0)) return '-0.0';
+    if (Number.isInteger(value) && !String(value).includes('e')) return `${value}.0`;
+  }
+  return String(value);
 }
 
 // Keep the MCP result types, including in LIST and named STRUCT fields.
@@ -57,9 +92,10 @@ const resultValue: DuckDBValueConverter<JS> = (value, type, convert) => {
     case DuckDBTypeId.BIT:
     case DuckDBTypeId.BIGNUM:
     case DuckDBTypeId.UNION:
+    case DuckDBTypeId.VARIANT:
     case DuckDBTypeId.MAP:
     case DuckDBTypeId.ARRAY:
-      return display(value);
+      return display(value, type);
   }
   return JSDuckDBValueConverter(value, type, convert);
 };

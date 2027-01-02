@@ -154,13 +154,20 @@ usual report without coverage. Sleep and workouts are unchanged.
   CSV field. Cast to `VARCHAR` to preserve those distinctions.
 - In JSON, `LIST` remains an array and named `STRUCT` remains an object.
   Unnamed tuples such as `row(1, 2)` now return `[1, 2]` instead of losing all
-  but the last field. `MAP` and fixed-length `ARRAY` remain display strings;
-  quoting and nested formatting can differ. Use `CAST(... AS VARCHAR)` for
-  DuckDB's own formatting, or select individual fields for further analysis.
+  but the last field. CSV lists now use ISO dates rather than the host's local
+  date format. For a named `STRUCT` in CSV, select individual fields or use
+  `to_json(...)` in SQL to avoid `[object Object]`.
+- `MAP`, `VARIANT` and fixed-length `ARRAY` remain display strings, not a
+  round-trip encoding. Nested timestamps with time zones display in UTC.
+  Number formatting and quoting can differ from DuckDB's own `CAST AS VARCHAR`.
+  In particular, as in 1.4.7, fixed arrays do not quote individual strings:
+  a comma is ambiguous and `'NULL'` looks like a missing value. Use `to_json(...)`
+  in SQL for unambiguous structured text.
 - The native binding cannot reliably return a `STRUCT` field named `__proto__`.
   Results declaring such a field, even nested, are rejected rather than silently
   dropping it. Rename the field or cast the struct to `VARCHAR` in SQL. This
-  limitation does not apply to top-level column aliases.
+  limitation does not apply to top-level column aliases. Dynamic `VARIANT`
+  object keys aren't declared; use `to_json(...)` in SQL if such keys may occur.
 
 ## Daily coverage
 
