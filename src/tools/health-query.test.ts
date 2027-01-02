@@ -1,5 +1,5 @@
 /* oxlint-disable anti-slop/no-chained-type-assertions, anti-slop/no-unknown-returns, anti-slop/require-safety-comment-for-type-assertion -- Focused partial class doubles exercise fail-closed and ordering paths without constructing unrelated native DuckDB state. */
-import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect, spyOn, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -179,6 +179,41 @@ describe('HealthQueryTool cold table references', () => {
     await coldDb.close();
   });
 
+  const steps = 'HKQuantityTypeIdentifierStepCount';
+  const shadow = `WITH ${steps} AS (SELECT 7 AS shadow)`;
+
+  test('direct SHOW targets the cold physical table; query forms describe the same-name CTE', async () => {
+    writeCsv(dir, `${steps}.csv`, 'startDate,unit,value', ['2020-01-01 12:00:00 +0000,count,350']);
+    await catalog.initialize();
+    for (const prefix of ['DESCRIBE', 'SHOW TABLE']) {
+      const query = `${shadow} SELECT column_name FROM (${prefix} ${steps})`;
+      expect((await queries.execute({ query })).rows).toEqual([['shadow']]);
+      expect(catalog.getLoadedTables()).toEqual([]);
+    }
+    const query = `${shadow} SELECT column_name FROM (SHOW ${steps})`;
+    expect((await queries.execute({ query })).rows).toContainEqual(['value']);
+    expect(catalog.getLoadedTables()).toEqual([steps.toLowerCase()]);
+    for (const source of [`main.${steps}`, `query_table('memory.main.${steps}')`]) {
+      await tables.unloadTable(steps.toLowerCase());
+      const result = await queries.execute({ query: `${shadow} SELECT value FROM ${source}` });
+      expect(result.rows).toEqual([[350]]);
+      expect(catalog.getLoadedTables()).toEqual([steps.toLowerCase()]);
+    }
+  });
+
+  test('query_table with a main prefix uses the CTE, not a malformed same-name CSV', async () => {
+    writeCsv(dir, `${steps}.csv`, 'unit,value', ['count,350']);
+    await catalog.initialize();
+    for (const argument of [
+      `'main.${steps}'`, `'"main"."${steps}"'`, `main.${steps}`, `['MAIN."${steps}"']`,
+      `CASE WHEN 'true'::BOOLEAN THEN 'main.${steps}' ELSE '${heart}' END`
+    ]) {
+      const query = `${shadow} FROM query_table(${argument})`;
+      expect((await queries.execute({ query })).rows).toEqual([[7]]);
+      expect(catalog.getLoadedTables()).toEqual([]);
+    }
+  });
+
   test('targeted metadata filters discover cold tables without loading other names', async () => {
     const name = hrv.toLowerCase();
     const cases: Array<[string, number]> = [
@@ -238,6 +273,9 @@ describe('HealthQueryTool cold table references', () => {
         `FROM query_table('${heart}' || 'VariabilitySDNN')`,
         `FROM query_table(CASE WHEN TRUE THEN '${hrv}' ELSE '${heart}' END)`,
         `FROM query_table(CASE WHEN FALSE THEN '${heart}' ELSE '${hrv}' END)`,
+        `FROM query_table(CASE WHEN 't'::BOOLEAN THEN '${hrv}' ELSE '${heart}' END)`,
+        `FROM query_table(CASE WHEN 'true'::BOOLEAN THEN '${hrv}' ELSE '${heart}' END)`,
+        `FROM query_table(CASE WHEN 'false'::BOOLEAN THEN '${heart}' ELSE '${hrv}' END)`,
         `FROM query_table(upper('${hrv}'::VARCHAR))`,
         `FROM query_table(['main."${hrv}"'])`,
         `FROM pragma_table_info('${hrv}')`,
@@ -257,6 +295,42 @@ describe('HealthQueryTool cold table references', () => {
 });
 
 describe('HealthQueryTool output formats', () => {
+  test('keeps the last value of a repeated label without overwriting explicit aliases', async () => {
+    const query = `SELECT 1 AS x, 2 AS x, 3 AS "x:1"`;
+    expect(await tool.execute({ query })).toMatchObject({ columns: ['x', 'x:1'], rows: [[2, 3]] });
+    expect(await tool.execute({ query, format: 'csv' })).toBe('x,x:1\n2,3');
+  });
+
+  test('preserves MAP and fixed ARRAY display strings and renders infinite dates as empty CSV fields', async () => {
+    const query = `SELECT MAP(['a','b'], ['a b','x,y']) AS m, [1,NULL,3]::INT[3] AS a,
+      TIMESTAMP '-infinity' AS t, TIME_NS '01:02:03.123456789' AS clock`;
+    const values = ["{a=a b, b='x,y'}", '[1, NULL, 3]', null, '01:02:03.123456789'];
+    expect((await tool.execute({ query })).rows).toEqual([values]);
+    expect(await tool.execute({ query, format: 'csv' })).toBe(
+      `m,a,t,clock\n"{a=a b, b='x,y'}","[1, NULL, 3]",,01:02:03.123456789`
+    );
+  });
+
+  test('matches legacy composite wire text, including unquoted fixed ARRAY elements', async () => {
+    const query = String.raw`SELECT ['a,b','NULL',NULL,'','o''brien','a\b']::VARCHAR[6] AS fixed,
+      MAP(['k'], [['raw','NULL',NULL,'a\b','c\,d']]) AS lists,
+      MAP(['k'], [{'a': 'x,y', 'b': 'text'}]) AS structs,
+      MAP(['k'], [row('a''b', 1::DOUBLE)]) AS tuples`;
+    const values = [
+      String.raw`[a,b, NULL, NULL, , o'brien, a\b]`, String.raw`{k=[raw, 'NULL', NULL, a\b, 'c\\,d']}`,
+      "{k={'a': 'x,y', 'b': text}}", String.raw`{k=('a\'b', 1.0)}`
+    ];
+    expect((await tool.execute({ query })).rows).toEqual([values]);
+    expect(await tool.execute({ query, format: 'csv' })).toBe(`fixed,lists,structs,tuples\n"${values.join('","')}"`);
+  });
+
+  test('returns nested VARIANT as display text in both JSON and CSV', async () => {
+    const query = `SELECT {'a': [1, 2], 'b': 'text', 'c': 'a,b'}::VARIANT AS v, 123::VARIANT AS n`;
+    const text = "{'a': [1, 2], 'b': text, 'c': 'a,b'}";
+    expect((await tool.execute({ query })).rows).toEqual([[text, '123']]);
+    expect(await tool.execute({ query, format: 'csv' })).toBe(`v,n\n"${text}",123`);
+  });
+
   test('formats dates as ISO strings and leaves SQL text unchanged', async () => {
     const result = await tool.execute({
       query: `SELECT TIMESTAMP '2026-07-27 00:30:00.123' AS sample,
@@ -308,6 +382,7 @@ describe('HealthQueryTool output formats', () => {
 describe('HealthDataDB query inspection', () => {
   const restrictedQueries: Array<[string, string]> = [
     ['write_log in the select list', "SELECT write_log('marker')"],
+    ['write_log nested in a function argument', "SELECT concat('text', write_log('marker'))"],
     ['write_log in a filter', "SELECT 1 WHERE write_log('marker')"],
     ['write_log in a CASE expression', "SELECT CASE WHEN true THEN write_log('marker') END"],
     ['write_log in an order expression', "SELECT 1 ORDER BY write_log('marker')"],
@@ -403,32 +478,70 @@ describe('HealthDataDB query inspection', () => {
     expect(inspection).toEqual({ status: 'accepted', tables: new Set(['metric', 'x']) });
   });
 
-  test('maps parser callback errors to validator infrastructure failure', async () => {
-    const inspectionDb = Object.create(HealthDataDB.prototype) as HealthDataDB;
-    inspectionDb.getConnection = (async () => ({
-      all: (_sql: string, _query: string, callback: (error: Error | null, rows: unknown[]) => void) => {
-        callback(new Error('parser unavailable'), []);
-      }
-    })) as typeof inspectionDb.getConnection;
+  test('discovery never binds a computed query_table argument', async () => {
+    await db.run('CREATE SEQUENCE discovery_check START 1');
+    const inspection = await db.inspectQuery(
+      "FROM query_table(CASE WHEN nextval('discovery_check') = 1 THEN 'Steps' ELSE 'Heart' END)"
+    );
+    expect(inspection).toEqual({ status: 'accepted', tables: new Set() });
+    expect(await db.execute("SELECT nextval('discovery_check') AS n")).toEqual([{ n: 1n }]);
+  });
 
-    await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toMatchObject({ status: 'validator-failure' });
+  test('SHOW only discovers the targeted local table', async () => {
+    for (const sql of ['SHOW Heart', 'SHOW main.Heart', 'SHOW memory.main.Heart']) {
+      expect(await db.inspectQuery(sql)).toEqual({ status: 'accepted', tables: new Set(['heart']) });
+    }
+    for (const sql of ['SHOW other.Heart', 'SHOW TABLES', 'SHOW ALL TABLES']) {
+      expect(await db.inspectQuery(sql)).toEqual({ status: 'accepted', tables: new Set() });
+    }
+  });
+
+  test('maps parser errors to validator infrastructure failure', async () => {
+    const conn = await db.getConnection();
+    const run = spyOn(conn, 'run').mockRejectedValue(new Error('parser unavailable'));
+    try {
+      await expect(db.inspectQuery('SELECT 1')).resolves.toEqual({ status: 'validator-failure' });
+      expect(run).toHaveBeenCalledWith('SELECT json_serialize_sql(?::VARCHAR) AS ast', ['SELECT 1']);
+    } finally {
+      run.mockRestore();
+    }
   });
 
   test('maps missing and malformed serialized ASTs to validator infrastructure failure', async () => {
+    const select = {
+      type: 'SELECT_NODE', cte_map: { map: [] }, select_list: [{ class: 'STAR' }], from_table: { type: 'EMPTY' }
+    };
     const malformedAsts = [
       undefined, '{not-json', '{"error":false}',
-      '{"statements":[{}]}', '{"error":"false","statements":[{}]}', '{"error":false,"statements":[{}]}'
+      '{"statements":[{}]}', '{"error":"false","statements":[{}]}', '{"error":false,"statements":[{}]}',
+      '{"error":false,"statements":[{"node":{"type":"SELECT_NODE"}}]}',
+      '{"error":false,"statements":[{"node":{"type":"UNKNOWN_NODE","cte_map":{"map":[]}}}]}',
+      ...[
+        { ...select, from_table: {
+          type: 'TABLE_FUNCTION', function: { class: 'FUNCTION', function_name: 'query_table', children: [] }
+        } },
+        { ...select, select_list: [] },
+        { ...select, select_list: [{ class: 'CONSTANT', literal: { kind: 'STRING' } }] },
+        { ...select, select_list: [{ class: 'FUNCTION', function_name: 'concat', arguments: [{}] }] },
+        { ...select, select_list: [{ class: 'FUNCTION', function_name: 123, arguments: [] }] },
+        { ...select, from_table: { type: 'SHOW_REF', show_type: 'SHOW', table_name: 'Steps' } },
+        { type: 'SET_OPERATION_NODE', cte_map: { map: [] }, children: [] }
+      ].map(node => JSON.stringify({ error: false, statements: [{ node }] }))
     ];
-
-    for (const ast of malformedAsts) {
-      const inspectionDb = Object.create(HealthDataDB.prototype) as HealthDataDB;
-      inspectionDb.getConnection = (async () => ({
-        all: (_sql: string, _query: string, callback: (error: Error | null, rows: unknown[] | undefined) => void) => {
-          callback(null, ast === undefined ? undefined : [{ ast }]);
-        }
-      })) as typeof inspectionDb.getConnection;
-
-      await expect(inspectionDb.inspectQuery('SELECT 1')).resolves.toMatchObject({ status: 'validator-failure' });
+    const conn = await db.getConnection();
+    const reader = await conn.run('SELECT 1');
+    const run = spyOn(conn, 'run').mockResolvedValue(reader);
+    const read = spyOn(reader, 'getRowObjectsJS');
+    try {
+      for (const ast of malformedAsts) {
+        read.mockResolvedValueOnce(ast === undefined ? [] : [{ ast }]);
+        await expect(db.inspectQuery('SELECT 1')).resolves.toEqual({ status: 'validator-failure' });
+      }
+      expect(read).toHaveBeenCalledTimes(malformedAsts.length);
+    } finally {
+      read.mockRestore();
+      run.mockRestore();
+      reader.closeSync();
     }
   });
 });

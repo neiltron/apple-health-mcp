@@ -10,7 +10,8 @@ analytical queries, and health summaries.
 
 ## Requirements
 
-- Node.js 22 or newer
+- Node.js 22 or newer on macOS, Windows or Linux (x64 or arm64). Keep npm
+  optional dependencies enabled: they supply the platform-specific DuckDB binary.
 - An Apple Health CSV export created with
   [Simple Health Export CSV](https://apps.apple.com/us/app/simple-health-export-csv/id1535380115)
 
@@ -40,12 +41,18 @@ the same command, arguments, environment, and `stdio` transport.
 
 ### Upgrades and compatibility
 
-Existing `stdio` configurations using `HEALTH_DATA_DIR` need no changes for 1.4.7.
+Existing `stdio` configurations using `HEALTH_DATA_DIR` need no changes.
 If your setup works, leave it as is.
 
-**npm 12 caution:** On macOS arm64 with Node.js 24.24, a fresh `npx` launch
-of 1.4.7 failed with npm 12.2.3 (missing `duckdb.node`) but worked with
-npm 11.21.3. Even pinning the version you already use can trigger a fresh install.
+**DuckDB 2:** Builds using DuckDB 2 install a prebuilt native binding without
+dependency install scripts. Version 1.4.7 uses the old driver: a fresh `npx`
+launch on macOS arm64 with Node.js 24.24 failed with npm 12.2.3 (missing
+`duckdb.node`) but worked with npm 11.21.3. Even pinning the version you
+already use can trigger a fresh install.
+
+If you automate queries, use explicit column names and unique aliases.
+DuckDB 2 can change generated column labels, metadata columns and rounding
+at floating-point ties. See [query result compatibility](https://github.com/neiltron/apple-health-mcp/blob/main/docs/querying.md#duckdb-2-result-compatibility).
 
 Check [GitHub Releases](https://github.com/neiltron/apple-health-mcp/releases)
 for changes to report calculations and accepted inputs, and for upgrade steps.

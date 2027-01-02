@@ -7,12 +7,17 @@ function isNumber(value: any): value is number {
   return Object(value) instanceof Number && Object(value) !== value;
 }
 
+function csvText(value: any): string {
+  // String(array) would silently apply the host timezone to nested dates.
+  if (Array.isArray(value)) return value.map(csvText).join(',');
+  return value instanceof Date ? value.toISOString() : String(value ?? '');
+}
+
 // RFC 4180: a field whose text contains a comma, quote, or line break must
 // be quoted, with embedded quotes doubled. Quoting keys off the rendered
 // text, so composite values such as DuckDB lists stay a single field.
 function escapeCsvField(value: any): string {
-  // Match JSON date output. Do not convert timestamps to the server's timezone.
-  const text = value instanceof Date ? value.toISOString() : String(value ?? '');
+  const text = csvText(value);
   return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 

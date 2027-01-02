@@ -33,6 +33,22 @@ terminate the process without waiting for cleanup or delivery.
 
 ## Components
 
+### DuckDB binding
+
+`@duckdb/node-api` is pinned to `2.0.1-r.2` and left external in the Node
+bundle. npm installs the appropriate native binding as an optional dependency.
+Each `HealthDataDB` opens its own in-memory instance, shares pending connection
+opens by ID and closes each materialized result after reading it, including on
+errors. `src/db/result.ts` adapts [query results](querying.md#duckdb-2-result-compatibility)
+before they reach the tools and cache.
+
+The pin also matters for `json_serialize_sql`: DuckDB 2 represents function
+arguments as `arguments[].expression`, literal strings and booleans as
+`literal.kind`/`literal.text`, and unqualified `SHOW` targets directly on the
+show reference. Recheck these shapes and scoped discovery before upgrading.
+Discovery parses the SQL; it does not prepare or bind the user's statement to
+find table names, which can evaluate expressions.
+
 ### Format importers
 
 `src/importers/` holds all ingestion-path format knowledge, one directory per
@@ -68,6 +84,11 @@ and loads only exact matches (`ensureTablesForQuery`). A query for
 `HKQuantityTypeIdentifierHeartRate`, even if the shorter name also appears in
 a comment, alias, or ordinary string literal.
 
+In DuckDB 2, a direct `SHOW X` targets the physical table even inside a query
+with a CTE named `X`; `DESCRIBE X` and `SHOW TABLE X` use that CTE. Likewise,
+`query_table('main.X')` can resolve to the CTE, whereas `FROM main.X` and
+`query_table('memory.main.X')` target the physical table.
+
 For `query_table` and functions such as `pragma_table_info`, prefer literal
 names or bare identifiers. `query_table` also accepts lists, including
 `list_append`. The loader looks through casts, `lower` and `upper` for
@@ -76,8 +97,9 @@ case-insensitive matching. It recognizes literal strings joined by `||` or
 with a string literal first. It matches complete names, not fragments or
 fallbacks that might name an unrelated table.
 
-Only literal `TRUE` or `FALSE` selects a `CASE` arm during discovery. The
-loader does not run SQL to resolve names or load every possible branch.
+A `CASE` arm is selected only for literal booleans (`TRUE`, `FALSE`, or a
+cast of `'t'`, `'f'`, `'true'` or `'false'` to boolean). The loader does not
+run SQL to resolve names or load every possible branch.
 Computed predicates such as `WHEN 1=1` and more complex expressions may
 require the table to be loaded already.
 
@@ -112,15 +134,16 @@ fixtures.
 
 `health_query` has two control layers.
 
-At startup, `setupDatabase` disables temporary disk storage. It limits file
+At startup, `HealthDataDB.initialize` disables temporary disk storage. It limits file
 access to `HEALTH_DATA_DIR`, disables external access, and locks these settings.
 Reads and writes outside the data directory fail. URL access, `ATTACH`, and
 extension installation also fail. The data directory stays readable and
 writable so the importer can read CSV files. DuckDB can still load a bundled
 extension. The query check rejects top-level `COPY` and `LOAD` statements.
 
-Before execution, the server sends the SQL to DuckDB's `json_serialize_sql`
-parser as a bound `VARCHAR`. The server accepts one analytical statement. The
+Before loading tables, looking up cached results or executing a query, the
+server sends the SQL to DuckDB's `json_serialize_sql` parser as a bound
+`VARCHAR`. The server accepts one analytical statement. The
 supported forms include `SELECT`, joins, CTEs, subqueries, set operations,
 FROM-first syntax, `DESCRIBE SELECT`, `SUMMARIZE`, `SHOW`, `TABLE`, and `VALUES`.
 Comments and a trailing semicolon are valid. The server rejects invalid or
@@ -169,9 +192,10 @@ DuckDB receives the configured memory limit, which defaults to 2048MB and is
 overridden by `MAX_MEMORY_MB`. A two-year multi-table export holds roughly
 1 GiB resident, so the default leaves headroom for loading full history.
 
-`max_temp_directory_size` is set to `0 bytes`. DuckDB therefore cannot spill to
-a temporary directory, which keeps health rows out of files on disk and turns an
-over-capacity load into an explicit error instead of silent disk use.
+`temp_directory` is empty and `max_temp_directory_size` is `0 bytes`. The
+first setting prevents implicit access to `.tmp` under the working directory;
+the second sets the spill capacity to zero. A load too large for memory fails
+rather than spilling health rows to disk.
 
 A periodic manager also estimates loaded-table memory from row counts and evicts
 least-recently-used tables under pressure. This estimate is approximate.

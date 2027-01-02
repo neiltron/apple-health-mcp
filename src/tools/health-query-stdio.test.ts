@@ -45,7 +45,7 @@ beforeAll(() => {
       '--format',
       'esm',
       '--external',
-      'duckdb'
+      '@duckdb/node-api'
     ],
     { cwd: process.cwd(), stdio: 'pipe' }
   );
@@ -255,6 +255,26 @@ describe('built MCP stdio', () => {
       });
     }, 15_000);
   }
+
+  test('preserves clock, interval and nested result types on the JSON wire', async () => {
+    const session = startServer({});
+    try {
+      await session.initialize();
+      const result = await session.callJson('health_query', {
+        query: `SELECT 1234567890123456789::BIGINT AS n,
+          [TIME '01:02:03.004', NULL] AS times, INTERVAL '1 second' AS elapsed,
+          {'day': DATE '2025-01-01', 'bits': '101'::BIT} AS sample,
+          TIMESTAMP '1969-12-31 23:59:59.999999' AS pre_epoch, DATE 'infinity' AS unbounded,
+          row(1, 2) AS pair`
+      });
+      expect(result.rows).toEqual([[
+        '1234567890123456789', ['01:02:03.004', null], { months: 0, days: 0, micros: 1000000 },
+        { day: '2025-01-01T00:00:00.000Z', bits: '101' }, '1970-01-01T00:00:00.000Z', null, [1, 2]
+      ]]);
+    } finally {
+      await session.close();
+    }
+  }, 20_000);
 
   test('EOF drains accepted requests and exits without a signal', async () => {
     const directory = mkdtempSync(join(dataDir, 'eof-'));
@@ -592,6 +612,19 @@ describe('built MCP stdio', () => {
         const rows = [['2026-07-27T00:30:00.123Z', '2026-07-27T00:00:00.000Z', 'say "hi",\nnext', '42', null]];
         expect(JSON.parse(texts.json).rows).toEqual(rows);
         expect(JSON.parse(texts.summary).sampleRows).toEqual(rows);
+
+        const instant = `TIMESTAMPTZ '2025-01-01 04:00:00.123456-05'`;
+        const nested = `SELECT [${instant}]::TIMESTAMPTZ[1] AS fixed,
+          MAP(['t'], [[${instant}]]) AS mapped, [${instant}] AS times`;
+        const fixed = '[2025-01-01 09:00:00.123456+00]';
+        const mapped = "{t=['2025-01-01 09:00:00.123456+00']}";
+        const iso = '2025-01-01T09:00:00.123Z';
+        const json = await session.callJson('health_query', { query: nested });
+        expect(json.rows).toEqual([[fixed, mapped, [iso]]]);
+        const csv = await session.request('tools/call', {
+          name: 'health_query', arguments: { query: nested, format: 'csv' }
+        });
+        expect(toolText(csv)).toBe(`fixed,mapped,times\n${fixed},${mapped},${iso}`);
       } finally {
         await session.close();
       }
